@@ -30,14 +30,14 @@ Microsoft Authenticator. ESXi ships no MFA of its own for host logins.
 > logins are the step they rely on, and there is no second factor available for
 > them. We think the approach has merit and that the findings underneath it — most
 > of which cost real debugging time — are worth more in the open than in a private
-> repo. Take the ideas, take the code, break it, improve it. Just do not mistake it
-> for something we will keep running for you.
+> repo. Take the ideas, take the code, break it, improve it.
 
 ## Why it exists
 
-The ransomware pattern on ESXi is consistent: add a backdoor account or plant an SSH
-key, log in as root, drop a payload, encrypt `/vmfs/volumes`. A stolen or planted
-credential is the load-bearing step, and it is the one a second factor removes.
+The ransomware pattern on ESXi is consistent: reset a root password, add a backdoor
+account or plant an SSH key, log in as root, drop a payload, encrypt `/vmfs/volumes`.
+A stolen or planted credential is the crucial step, and it is the one a second
+factor removes.
 
 ## How it works
 
@@ -89,7 +89,7 @@ the console, but **not** on the Web UI.
 | --- | --- |
 | [**INSTALL.md**](INSTALL.md) | Step-by-step install, verification, and rollback. Start here. |
 | [**GOTCHAS.md**](GOTCHAS.md) | Everything ESXi does that will surprise you. Useful even if you never install this. |
-| [docs/esxi-mfa-design.md](docs/esxi-mfa-design.md) | Why this shape: threat coverage, the seed-sealing rationale, measured results. |
+| [docs/esxi-mfa-design.md](docs/esxi-mfa-design.md) | Why this design: threat coverage, the seed-sealing rationale, measured results. |
 | [docs/mfa-runbook.md](docs/mfa-runbook.md) | Day-to-day operation, uninstall, and lockout recovery. |
 | [mfa/README.md](mfa/README.md) | Component map. |
 
