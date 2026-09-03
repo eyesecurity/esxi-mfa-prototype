@@ -1,0 +1,96 @@
+#!/bin/sh
+# uninstall.sh — remove ESXi TOTP MFA. Runs ON the ESXi host.
+#
+# Order is deliberate: the PAM line goes first, then the profile stanza, then the
+# boot hook. Every step removes an enforcement point before anything it depends on
+# disappears, so an interrupted uninstall always leaves the host *more* reachable,
+# never less.
+#
+# Enrolment secrets on the datastore are left alone unless --purge is given, so an
+# accidental uninstall does not force everyone to re-enrol.
+
+set -u
+
+PAM_FILE=/etc/pam.d/system-auth-tally
+PROFILE_LOCAL=/etc/profile.local
+LOCAL_SH=/etc/rc.local.d/local.sh
+CONF_DIR=/etc/eye-mfa
+HELPER=/opt/eyemfa/bin/esximfa
+
+PURGE=0
+[ "${1:-}" = "--purge" ] && PURGE=1
+
+log() { echo "$*"; }
+
+# --- 1. PAM ------------------------------------------------------------------
+# Other tools may share this file, so filter only our own line.
+if grep -q "pam_esximfa" "$PAM_FILE" 2>/dev/null; then
+	tmp=/tmp/.mfa.un.$$
+	grep -v "pam_esximfa" "$PAM_FILE" > "$tmp"
+	if [ -s "$tmp" ] && grep -q "pam_tally2.so" "$tmp"; then
+		cat "$tmp" > "$PAM_FILE" && log "PAM: line removed"
+	else
+		rm -f "$tmp"
+		log "ERROR: refusing to write a suspicious $PAM_FILE; left as-is"
+		exit 1
+	fi
+	rm -f "$tmp"
+	log "PAM: only pam_esximfa lines were removed; any other tool's hooks are intact"
+else
+	log "PAM: no line present"
+fi
+
+# --- 2. profile layer --------------------------------------------------------
+if grep -q "eye-mfa begin" "$PROFILE_LOCAL" 2>/dev/null; then
+	tmp=/tmp/.mfa.prof.$$
+	sed '/eye-mfa begin/,/eye-mfa end/d' "$PROFILE_LOCAL" > "$tmp"
+	[ -s "$tmp" ] && cat "$tmp" > "$PROFILE_LOCAL" && log "profile: stanza removed"
+	rm -f "$tmp"
+else
+	log "profile: no stanza present"
+fi
+
+# --- 3. boot hook ------------------------------------------------------------
+if grep -q "eye-mfa begin" "$LOCAL_SH" 2>/dev/null; then
+	tmp=/tmp/.mfa.local.$$
+	sed '/eye-mfa begin/,/eye-mfa end/d' "$LOCAL_SH" > "$tmp"
+	[ -s "$tmp" ] && cat "$tmp" > "$LOCAL_SH" && log "boot hook: removed"
+	rm -f "$tmp"
+else
+	log "boot hook: not present"
+fi
+
+# --- 4. secrets --------------------------------------------------------------
+# Resolve both locations before deleting anything.
+STORE_DIR=$("$HELPER" status 2>/dev/null | sed -n 's|^store: \(.*\)/store.json$|\1|p')
+KEY_FILE=$("$HELPER" keypath 2>/dev/null)
+
+rm -rf "$CONF_DIR" 2>/dev/null && log "removed $CONF_DIR"
+
+if [ "$PURGE" = "1" ]; then
+	[ -n "$STORE_DIR" ] && rm -rf "$STORE_DIR" && log "purged enrolment store $STORE_DIR"
+	# The key is NOT under $CONF_DIR — it lives on OSDATA, so it has to be removed
+	# explicitly or --purge would leave the seed key behind after deleting the
+	# seeds it protects.
+	if [ -n "$KEY_FILE" ] && [ -f "$KEY_FILE" ]; then
+		rm -f "$KEY_FILE" && log "purged seed key $KEY_FILE"
+		rmdir "$(dirname "$KEY_FILE")" 2>/dev/null
+	fi
+else
+	# Both are kept, and they are kept *together* on purpose: the store is sealed
+	# with that key, so discarding one would quietly turn "enrolment secrets kept"
+	# into "everyone re-enrols".
+	log "NOTE: enrolment secrets kept at ${STORE_DIR:-<datastore>/eye-mfa}"
+	log "      seed key kept at ${KEY_FILE:-<osdata>/eye-mfa/seed.key}"
+	log "      re-run with --purge to delete both"
+fi
+
+# Persists the removals — and, on a non-purge run, the kept key.
+/sbin/auto-backup.sh >/dev/null 2>&1 || log "WARNING: auto-backup failed"
+
+log ""
+log "MFA removed from the login path. The VIB is still installed —"
+log "removing it needs a reboot (its tardisk stays busy while sshd holds the"
+log "mapping), but with the PAM line gone it is inert:"
+log "    esxcli software vib remove -n eyemfa"
+exit 0

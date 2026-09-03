@@ -1,0 +1,329 @@
+#!/bin/sh
+# install.sh — wire up ESXi TOTP MFA. Runs ON the ESXi host.
+#
+#   install.sh                enrol, prove it works, then enforce
+#   install.sh --boot         re-apply config only (called from rc.local.d)
+#   install.sh --enforce      skip the interactive proof (unattended; risky)
+#   install.sh --mode optional|requisite
+#
+# The safety gate matters more than anything else here. The console and DCUI
+# traverse the same PAM stack as SSH, so an MFA module that rejects everyone locks
+# the host with no way back in short of a reinstall. This script therefore refuses
+# to write a `requisite` PAM line until a real code has been verified in this
+# session — you cannot lock yourself out by running it.
+#
+# Escape hatch if it ever goes wrong: delete the pam_esximfa line from
+# /etc/pam.d/system-auth-tally. That file is hot-editable and takes effect on the
+# next login. The VIB itself cannot be hot-removed (its tardisk stays busy while
+# sshd holds the mapping), so config is the lever, not the package.
+
+set -u
+
+MODULE=/opt/eyemfa/lib/pam_esximfa.so
+HELPER=/opt/eyemfa/bin/esximfa
+PROFILE_SH=/opt/eyemfa/bin/mfa-profile.sh
+PAM_FILE=/etc/pam.d/system-auth-tally
+PROFILE_LOCAL=/etc/profile.local
+LOCAL_SH=/etc/rc.local.d/local.sh
+CONF_DIR=/etc/eye-mfa
+CONF=$CONF_DIR/esximfa.conf
+# The key that seals the TOTP seeds. Resolved by the helper rather than hardcoded:
+# it lives on OSDATA (persistent, local, and NOT published by hostd as a datastore,
+# so the Host Client browser and /folder cannot reach it), or on /bootbank where a
+# host has no OSDATA. It is deliberately NOT under /etc — auto-backup.sh only
+# persists /etc files carrying a `.#` visorfs marker, which a new directory never
+# gets, so a key there vanishes at the next reboot. See find_key_dir() in esximfa.
+# Resolved lazily, because enrolment is what creates it.
+keyfile() { "$HELPER" keypath 2>/dev/null; }
+# Enforcing control flag. `module_unknown=ignore` is load-bearing, not cosmetic:
+# hostd cannot dlopen the module from /opt, and a CommunitySupported VIB may not
+# install into /lib/security. Without this, hostd's load failure would deny every
+# vSphere API and Host Client login. `default=bad` keeps a genuine rejection fatal,
+# so MFA is still enforced everywhere the module does load (sshd, console).
+CTL_ENFORCE="[success=ok module_unknown=ignore default=bad]"
+CTL_MONITOR="optional"
+MARK_BEGIN="# --- eye-mfa begin (managed, do not edit) ---"
+MARK_END="# --- eye-mfa end ---"
+EXEMPT_DEFAULT="vpxuser,dcui"
+
+BOOT=0
+ENFORCE_NOPROOF=0
+MODE=requisite
+ALLOW_UNSYNCED=0
+
+for arg in "$@"; do
+	case "$arg" in
+	--boot) BOOT=1 ;;
+	--enforce) ENFORCE_NOPROOF=1 ;;
+	--mode=optional) MODE=optional ;;
+	--mode=requisite|--mode=enforce) MODE=requisite ;;
+	--allow-unsynced) ALLOW_UNSYNCED=1 ;;
+	*) echo "unknown option: $arg" >&2; exit 2 ;;
+	esac
+done
+
+log() { [ "$BOOT" = "1" ] && logger -t eyemfa-install "$*" || echo "$*"; }
+die() { log "ERROR: $*"; exit 1; }
+
+# --- preflight ---------------------------------------------------------------
+
+[ -f "$MODULE" ] || die "$MODULE missing — install the eyemfa VIB first"
+[ -x "$HELPER" ] || die "$HELPER missing — install the eyemfa VIB first"
+[ -f "$PAM_FILE" ] || die "$PAM_FILE missing"
+
+check_clock() {
+	# TOTP is time-based: a host whose clock drifts stops accepting codes, and
+	# every enrolled account is then locked out at once.
+	enabled=$(esxcli system ntp get 2>/dev/null | sed -n 's/^ *Enabled: *//p')
+	if [ "$enabled" != "true" ]; then
+		if [ "$ALLOW_UNSYNCED" = "1" ]; then
+			log "WARNING: NTP is not enabled; codes will drift out of sync"
+			return 0
+		fi
+		log ""
+		log "REFUSING: NTP is not enabled on this host, and TOTP depends on the clock."
+		log "  Enable it, then re-run:"
+		log "    esxcli system ntp set --server=<ntp-server> --enabled=true"
+		log "    esxcli network firewall ruleset set -e true -r ntpClient"
+		log "  Or re-run with --allow-unsynced if you accept the risk."
+		exit 1
+	fi
+	return 0
+}
+
+# The seeds are useless without the key, and the key lives on a ramdisk. If
+# auto-backup.sh never ran, a reboot loses it: every sealed seed becomes
+# undecryptable and MFA fails OPEN — silently, which is the whole problem. Detect
+# that and say so, at boot as well as at install.
+check_key() {
+	sealed=$("$HELPER" status 2>/dev/null | awk '$4 == "sealed" { n++ } END { print n + 0 }')
+	key=$(keyfile)
+	if [ -n "$key" ] && [ -f "$key" ]; then
+		[ "$BOOT" = "1" ] || log "key: $key ($sealed sealed seed(s))"
+		return 0
+	fi
+	if [ "$sealed" -gt 0 ]; then
+		log "WARNING: the seed key (${key:-unresolved}) is MISSING but $sealed sealed"
+		log "         seed(s) exist. Verification FAILS OPEN until it is restored —"
+		log "         MFA is not being enforced for those accounts. Restore the key"
+		log "         from your off-host backup, or unenrol and re-enrol them."
+	fi
+	return 0
+}
+
+warn_secure_boot() {
+	if /bin/vsish -e cat /secureBoot/status 2>/dev/null | grep -q 'successfully completed:1'; then
+		log ""
+		log "WARNING: secure boot is ENABLED."
+		log "  /etc/profile.local does not run under secure boot, so layer 2 (the"
+		log "  public-key path) will NOT be enforced, and this installer's boot hook"
+		log "  will not re-apply the PAM line after a reboot."
+	fi
+}
+
+# --- config ------------------------------------------------------------------
+
+write_conf() {
+	mkdir -p "$CONF_DIR" || die "cannot create $CONF_DIR"
+	chmod 0700 "$CONF_DIR"
+	store_dir=$("$HELPER" status 2>/dev/null | sed -n 's|^store: \(.*\)/store.json$|\1|p')
+	# The canonical config lives beside the store on the datastore so operator
+	# edits survive a reboot; /etc is a ramdisk and gets rebuilt.
+	if [ -n "$store_dir" ] && [ -f "$store_dir/esximfa.conf" ]; then
+		cp -f "$store_dir/esximfa.conf" "$CONF"
+	elif [ ! -f "$CONF" ]; then
+		cat > "$CONF" <<'EOF'
+# esximfa configuration. Edit the copy on the datastore beside store.json —
+# /etc is a ramdisk and this file is rebuilt from there at every boot.
+TOTP_SKEW_STEPS=1
+TOTP_DIGITS=6
+TOTP_PERIOD=30
+BYPASS_CODE_COUNT=10
+THROTTLE_MAX_FAILS=10
+THROTTLE_WINDOW=900
+EOF
+		[ -n "$store_dir" ] && cp -f "$CONF" "$store_dir/esximfa.conf" 2>/dev/null
+	fi
+	chmod 0600 "$CONF"
+}
+
+# --- PAM ---------------------------------------------------------------------
+
+# Insert as the FIRST rule of the auth stack. Ordering is not cosmetic: further
+# down, system-auth-tally short-circuits on `sufficient pam_succeed_if service =
+# login` and `= dcui`, so a line appended at the bottom would never fire for
+# console or DCUI logins.
+#
+# Anything else that hooks ESXi authentication lands in this same file, because it
+# is the only writable node every login traverses. Only ever add and remove our own
+# marked lines — never rewrite the file wholesale.
+patch_pam() {
+	if [ "$MODE" = "optional" ]; then
+		ctl=$CTL_MONITOR
+	else
+		ctl=$CTL_ENFORCE
+	fi
+
+	# sed, not tr: ESXi's busybox is built without tr(1).
+	exempt=$(sed -n 's/^EXEMPT_USERS=//p' "$CONF" 2>/dev/null | sed 's/"//g')
+	[ -n "$exempt" ] || exempt=$EXEMPT_DEFAULT
+
+	want="auth     $ctl  $MODULE exempt=$exempt tries=3"
+
+	if grep -qF "$want" "$PAM_FILE" 2>/dev/null; then
+		log "PAM: already wired ($MODE)"
+		return 0
+	fi
+
+	# Drop any previous line of ours, then insert. Only our own line is touched —
+	# other tools may legitimately have hooks in this same file.
+	tmp=/tmp/.mfa.pam.$$
+	grep -v "pam_esximfa" "$PAM_FILE" > "$tmp" || { rm -f "$tmp"; die "PAM filter failed"; }
+
+	tmp2=/tmp/.mfa.pam2.$$
+	awk -v line="$want" '
+	  /^auth[ \t]/ && !done { print line; done = 1 }
+	  { print }
+	  END { if (!done) exit 3 }
+	' "$tmp" > "$tmp2" || { rm -f "$tmp" "$tmp2"; die "no auth stack found in $PAM_FILE"; }
+	rm -f "$tmp"
+
+	# Never write a system-auth-tally that has lost its real content: that file is
+	# in the authentication path for every service on the host.
+	[ -s "$tmp2" ] || { rm -f "$tmp2"; die "PAM patch produced an empty file"; }
+	grep -q "pam_tally2.so" "$tmp2" || { rm -f "$tmp2"; die "PAM patch lost pam_tally2 — refusing"; }
+
+	cat "$tmp2" > "$PAM_FILE" || { rm -f "$tmp2"; die "cannot write $PAM_FILE"; }
+	rm -f "$tmp2"
+	log "PAM: wired $MODE, control=$ctl (exempt=$exempt)"
+}
+
+# --- profile layer -----------------------------------------------------------
+
+patch_profile() {
+	[ -f "$PROFILE_LOCAL" ] || die "$PROFILE_LOCAL missing"
+	if grep -q "eye-mfa begin" "$PROFILE_LOCAL" 2>/dev/null; then
+		log "profile: stanza already present"
+		return 0
+	fi
+	{
+		echo "$MARK_BEGIN"
+		echo "[ -r $PROFILE_SH ] && . $PROFILE_SH"
+		echo "$MARK_END"
+	} >> "$PROFILE_LOCAL" || die "cannot append to $PROFILE_LOCAL"
+	log "profile: layer 2 stanza added to $PROFILE_LOCAL"
+}
+
+install_boot_hook() {
+	[ -f "$LOCAL_SH" ] || die "$LOCAL_SH missing"
+	if grep -q "eye-mfa begin" "$LOCAL_SH" 2>/dev/null; then
+		log "boot hook: already present"
+		return 0
+	fi
+	tmp=/tmp/.mfa.local.$$
+	# local.sh ends in `exit 0`; anything appended after it never runs.
+	awk -v b="$MARK_BEGIN" -v e="$MARK_END" -v m="$MODE" '
+	  /^exit 0/ && !done {
+	     print b
+	     print "[ -x /opt/eyemfa/bin/install.sh ] && /opt/eyemfa/bin/install.sh --boot --mode=" m " >/dev/null 2>&1"
+	     print e
+	     done = 1
+	  }
+	  { print }
+	  END { if (!done) exit 3 }
+	' "$LOCAL_SH" > "$tmp" || { rm -f "$tmp"; die "no 'exit 0' in $LOCAL_SH"; }
+	cat "$tmp" > "$LOCAL_SH" || { rm -f "$tmp"; die "cannot write $LOCAL_SH"; }
+	rm -f "$tmp"
+	chmod +x "$LOCAL_SH"
+	log "boot hook: added to $LOCAL_SH"
+}
+
+# --- boot-time path ----------------------------------------------------------
+
+if [ "$BOOT" = "1" ]; then
+	write_conf
+	check_key
+	patch_pam
+	patch_profile
+	exit 0
+fi
+
+# --- interactive install -----------------------------------------------------
+
+check_clock
+warn_secure_boot
+write_conf
+
+echo
+echo "ESXi MFA installer"
+echo "  module : $MODULE"
+echo "  helper : $HELPER"
+echo "  store  : $("$HELPER" status 2>/dev/null | sed -n 's/^store: //p')"
+echo
+
+# Enrol root unless it already is.
+if "$HELPER" probe root >/dev/null 2>&1; then
+	echo "root is already enrolled (esximfa status to review)."
+	echo "To re-enrol and invalidate the old authenticator entry: esximfa enroll root --force"
+else
+	"$HELPER" enroll root || die "enrolment failed"
+fi
+
+# Seal any seed still held in plaintext — the upgrade path for a host that enrolled
+# users before sealing existed. Creates the key if enrolment did not, and is a no-op
+# once everything is sealed. Fail the install rather than enforce on a store we
+# could not seal.
+"$HELPER" migrate || die "could not seal the seed store"
+check_key
+
+# The safety gate: prove a code verifies before anything is enforced.
+if [ "$ENFORCE_NOPROOF" = "1" ]; then
+	log "WARNING: --enforce given, skipping the interactive proof"
+else
+	echo "Before MFA is enforced, confirm your authenticator works."
+	echo "You will not be locked out: nothing is enforced until this succeeds."
+	echo
+	if ! "$HELPER" test root; then
+		echo
+		echo "Code did not verify — installing PAM line as 'optional' instead of"
+		echo "'requisite', so logins keep working. Fix the authenticator, then run:"
+		echo "    /opt/eyemfa/bin/install.sh --mode=requisite"
+		echo
+		MODE=optional
+	fi
+fi
+
+patch_pam
+patch_profile
+install_boot_hook
+
+# Persists the PAM line, the profile stanza and the boot hook. It does NOT carry the
+# seed key — that is why the key lives on OSDATA and not in /etc.
+log "persisting /etc to state.tgz"
+/sbin/auto-backup.sh >/dev/null 2>&1 || log "WARNING: auto-backup failed"
+
+echo
+echo "Installed. MFA mode: $MODE"
+echo
+echo "  Seeds are sealed at rest. Key: $(keyfile)"
+echo "  It is deliberately NOT on the datastore, so a datastore backup, a Host"
+echo "  Client download or a SAN-level read cannot reach it — and equally, they"
+echo "  cannot restore it. Copy it off-host now:"
+echo "      $HELPER keypath | xargs cat        # store in the password manager"
+echo
+echo "  Layer 1 (PAM)     : password / keyboard-interactive SSH, console"
+echo "  Layer 2 (profile) : interactive login shells, incl. public-key logins"
+echo
+echo "  Web UI / vSphere API is NOT second-factored (no prompt channel exists,"
+echo "  and hostd cannot load the module). Those logins are allowed on password"
+echo "  alone, including for accounts that are not enrolled."
+echo
+echo "  Known gap: pubkey 'ssh host \"cmd\"', scp and sftp are NOT covered."
+echo
+echo "  Verify now, from a SECOND session, before closing this one:"
+echo "      ssh root@<host>            # expect a Verification code: prompt"
+echo
+echo "  If anything goes wrong, disarm instantly with:"
+echo "      sed -i '/pam_esximfa/d' $PAM_FILE"
+echo
+exit 0

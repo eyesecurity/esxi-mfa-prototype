@@ -1,0 +1,456 @@
+# ESXi MFA — install, remove, and get back in
+
+Operational runbook. Everything here was exercised during development on
+**ESXi 8.0U3 build-24677879**; the few inferred points are marked.
+
+> **Research proof-of-concept.** Unsupported, no warranty, lab-proven only. Start
+> at [the README](../README.md); [INSTALL.md](../INSTALL.md) is the guided install.
+
+Read [`esxi-mfa-design.md`](esxi-mfa-design.md) first if you have not.
+**Do not install on an AD-joined host** — unenrolled domain users get locked out of
+SSH and the console. See the design doc.
+
+---
+
+## 0. Take a restore point first
+
+This is the single most valuable thing you can do, and on a virtualised host it
+takes about a minute.
+
+**If ESXi is nested or virtualised, snapshot the VM.** A hypervisor-level snapshot
+is the one escape hatch that **cannot be locked out**, because reverting it needs no
+guest login at all. Take your own, named for this change — do not plan to revert to
+a shared baseline that predates other people's work. See
+[§4.3](#43-full-restore--no-guest-login-required).
+
+**On physical hardware you have no equivalent**, and that changes the risk
+materially: there is no undo for a PAM lockout. Compensate with the break-glass
+account in [§1.5](#15-break-glass-account--set-this-up-at-install-time), a saved
+host configuration, and out-of-band console access you have actually tested.
+
+```sh
+vim-cmd hostsvc/firmware/backup_config     # useful, but it will not undo a lockout
+```
+
+Also confirm you have a working SSH key for root:
+
+```sh
+ssh -i <key> root@<esxi> 'echo ok'      # must print ok
+```
+
+That command form is your emergency channel — see [§4.1](#41-disarm-over-ssh-30-seconds).
+Without it you are relying on bypass codes or a snapshot revert.
+
+**Arrange a second, independent route to that channel** before you need it — a jump
+host on the management network, reached without whatever VPN or tunnel your
+workstation uses:
+
+```sh
+# direct
+ssh -i <key> root@<esxi> 'echo ok'
+
+# relayed via a jump host that does not share your workstation's path to the host
+ssh -i <jumpkey> <user>@<jump-host> "ssh -i <key-on-jump-host> root@<esxi> 'echo ok'"
+```
+
+This matters more than it looks. If your own network path drops, ESXi looks dead
+from your workstation while being perfectly healthy, and the temptation is to reach
+for a restore you do not need. A second route distinguishes "my path is down" from
+"the host is down" in one command.
+
+---
+
+## 1. Install
+
+Prerequisites: **NTP enabled**, host acceptance level `CommunitySupported`,
+**secure boot off** (unsigned VIB), remote syslog configured.
+
+```sh
+# --- on your build machine ---
+cd /path/to/repo/mfa
+MKVIB=/path/to/your/vib-builder.py ./build-vib.sh    # refuses to package if glibc
+                                                     # symbols are too new
+scp dist/*_eyemfa_*.vib root@<esxi>:/tmp/
+```
+
+You have to supply the VIB packaging tool — see
+[INSTALL.md §1](../INSTALL.md#step-1--package-the-vib), which documents the payload
+layout and descriptor fields it has to produce.
+
+```sh
+# --- on the ESXi host: install ---
+esxcli software vib install -v /tmp/<file>.vib
+/opt/eyemfa/bin/install.sh
+```
+
+The installer will:
+
+1. refuse if NTP is off (`--allow-unsynced` to override — only if you accept drift);
+2. warn if secure boot is on (layer 2 and the boot hook will not work);
+3. enrol `root` and print a **QR code** plus **10 single-use bypass codes**;
+4. **require you to type a working code before enforcing anything.**
+
+Step 4 is the safety gate: if the code does not verify, it installs the PAM line as
+`optional` instead of enforcing, so logins keep working. You cannot lock yourself out
+by running the installer. Save the bypass codes somewhere off-host before continuing.
+
+`/tmp` is a ramdisk — if you reboot before installing, re-copy the `.vib`.
+
+### Verify — from a second session, before closing the first
+
+Keep your current session open. In a new one:
+
+```sh
+ssh root@<esxi>                 # expect: Verification code:  then Password:
+```
+
+```sh
+# on the host
+esximfa status                  # enrolment, remaining bypass codes, seed key state
+```
+
+Expect `key: /vmfs/volumes/OSDATA-<uuid>/eye-mfa/seed.key (ok)` and `sealed` in the
+SEED column. Then back the key up — see [§2.5](#25-the-seed-key--back-it-up-now).
+
+---
+
+## 1.5 Break-glass account — set this up at install time
+
+A named local account that bypasses MFA on every path. It is what turns "locked
+out forever" into "locked out for two minutes", and it is the right answer to
+"can we exempt the console?" — because it does not weaken the console for everyone,
+and PAM cannot tell a physically-attended console from an iLO/iDRAC virtual one
+anyway.
+
+### Create it
+
+```sh
+esxcli system account add -i breakglass -p '<long-random>' -c '<long-random>' \
+    -d 'break-glass, MFA-exempt, see password manager'
+esxcli system permission set -i breakglass -r Admin
+```
+
+Do **not** enrol it — the layer 1 exemption is checked *before* the enrolment
+probe, so an exempt account is allowed while unenrolled. Store the password
+off-host (password manager or sealed envelope). Keep it a **local** account, never
+AD.
+
+### Exempt it — both layers, or it will not work
+
+This is the part that bites. `exempt=` only covers layer 1. Layer 2 has its own
+**hardcoded** list (`vpxuser dcui`) in `mfa-profile.sh`, so an account exempted
+only in the PAM line gets refused an interactive shell — it would be treated as
+unenrolled and denied. Do both.
+
+**Layer 1** — set it in the config on the datastore, so the boot hook regenerates
+the PAM line correctly rather than reverting to the default:
+
+```sh
+# /vmfs/volumes/<datastore>/eye-mfa/esximfa.conf
+EXEMPT_USERS=vpxuser,dcui,breakglass
+```
+
+```sh
+/opt/eyemfa/bin/install.sh --boot      # re-writes the PAM line from the config
+grep pam_esximfa /etc/pam.d/system-auth-tally   # confirm exempt= lists breakglass
+```
+
+**Layer 2** — guard the source line in `/etc/profile.local`. That file is writable,
+and the installer only adds its stanza when the marker is absent, so a customised
+stanza survives the boot re-apply:
+
+```sh
+# --- eye-mfa begin (managed, do not edit) ---
+case "${USER:-}" in
+  breakglass) ;;                                   # break-glass: no second factor
+  *) [ -r /opt/eyemfa/bin/mfa-profile.sh ] && . /opt/eyemfa/bin/mfa-profile.sh ;;
+esac
+# --- eye-mfa end ---
+```
+
+Verified on ESXi: `$USER` is populated in a login shell (`USER=[root]`, `$0=-sh`),
+and the `case` construct works in busybox `ash`.
+
+### Then prove it, before you need it
+
+```sh
+ssh breakglass@<esxi>          # expect NO code prompt, straight to a shell
+```
+
+### What it costs, plainly
+
+- **It is a permanent MFA bypass on every path.** Whoever has that password has the
+  host, second factor or not.
+- **The account name is discoverable.** `exempt=` sits in
+  `/etc/pam.d/system-auth-tally`, which is world-readable. Only the password
+  protects it — so make it long and random, never reuse it, and rotate after every
+  use.
+- **`pam_tally2` still applies** (`deny=5 unlock_time=900 even_deny_root`). Five
+  wrong guesses locks your break-glass for 15 minutes. That is useful against
+  brute force and inconvenient in an emergency — know it before the emergency.
+- **Alert on every use.** Layer 1 logs
+  `pam_esximfa: exempt user=breakglass svc=… rhost=…`. A break-glass login outside
+  an incident is itself an incident.
+
+### Known rough edge
+
+Needing to edit `profile.local` by hand is a wart. The clean fix is for
+`mfa-profile.sh` to read `EXEMPT_USERS` from `/etc/eye-mfa/esximfa.conf` instead of
+hardcoding its list — a small change, not yet made. Until then, follow both steps
+above.
+
+**Integration untested end to end.** Both dependencies are verified individually
+(`$USER` in a login shell, the `case` guard under `ash`, and layer 1's exempt
+short-circuit ahead of the enrolment probe), but the combination has not been
+exercised with MFA installed on a host.
+
+---
+
+## 2. Day-to-day
+
+```sh
+esximfa status                  # who is enrolled, bypass codes left, seed key state
+esximfa enroll <user>           # new user (QR + 10 codes)
+esximfa enroll <user> --force   # re-enrol; invalidates old authenticator + codes
+esximfa test <user>             # prove a code verifies, changes nothing
+esximfa keypath                 # where the seed key lives
+esximfa migrate                 # seal any plaintext seeds; idempotent
+esximfa unenroll <user>         # NOTE: unenrolled accounts are DENIED on SSH/console
+```
+
+Config lives at `/vmfs/volumes/<datastore>/eye-mfa/esximfa.conf` — **edit that copy**,
+not `/etc/eye-mfa/`, which is a ramdisk rebuilt from it at every boot.
+
+---
+
+## 2.5 The seed key — back it up now
+
+Seeds in the store are sealed. The key is **not** on the datastore, on purpose:
+
+```sh
+esximfa keypath
+# /vmfs/volumes/OSDATA-<uuid>/eye-mfa/seed.key      0600, 32 bytes
+```
+
+That is what stops a Host Client datastore download, another cluster host, a SAN/NFS
+reader or a datastore backup from walking off with seeds that would mint valid codes
+forever. Design rationale: [design doc, *Seeds are sealed*](esxi-mfa-design.md#seeds-are-sealed-because-a-datastore-is-not-a-private-place).
+
+The consequence you have to plan for: **it is the one piece of state a datastore
+backup will not bring back.**
+
+```sh
+# copy it off-host, into the password manager beside the bypass codes
+ssh -i <key> root@<esxi> 'cat $(/opt/eyemfa/bin/esximfa keypath)'
+```
+
+### It is on OSDATA because `/etc` cannot hold it
+
+Do **not** move it to `/etc`. That was tried and it silently breaks: `auto-backup.sh`
+only saves `/etc` files carrying a `.#<name>` visorfs marker, and a brand-new
+directory never gets one, so the key is absent after the next reboot — sealed seeds
+stop decrypting and MFA fails **open**. OSDATA needs no backup hook; it is
+persistent storage. Hosts with no OSDATA (USB/SD boot) fall back to `/bootbank`,
+which `esximfa status` flags, because an ESXi upgrade can lose it.
+
+### Restoring it
+
+```sh
+KEY=$(esximfa keypath)
+mkdir -p "$(dirname "$KEY")" && chmod 0700 "$(dirname "$KEY")"
+vi "$KEY"                      # paste the KEY_V1= line from your backup
+chmod 0600 "$KEY"
+esximfa status                 # expect key: ... (ok)
+```
+
+No `auto-backup.sh` needed — OSDATA persists on its own.
+
+### If the key is genuinely gone
+
+Sealed seeds are unrecoverable, and **MFA is failing open for those accounts** until
+you fix it — `esximfa status` and every boot's `syslog.log` say so. You are not
+locked out; you are unprotected, which is worse if unnoticed. Recover by re-enrolling:
+
+```sh
+esximfa status                          # confirm which accounts are affected
+esximfa unenroll <user>                 # then re-enrol, new QR + new bypass codes
+esximfa enroll <user>
+```
+
+Bypass codes still work while the key is missing — they are hashed independently.
+
+---
+
+## 3. Uninstall
+
+### 3a. Remove enforcement (no reboot, keeps enrolments)
+
+```sh
+/opt/eyemfa/bin/uninstall.sh
+```
+
+Removes the PAM line, the `profile.local` stanza, the boot hook and `/etc/eye-mfa/`,
+then runs `auto-backup.sh`. It removes only its own lines, so any other tool's hooks
+in the same PAM file survive.
+Enrolment secrets on the datastore are kept — and so is the seed key on OSDATA,
+deliberately and together: the kept store is sealed with that key, so dropping one
+would turn "secrets kept" into "everyone re-enrols" on the next install.
+
+### 3b. Also delete the enrolment secrets
+
+```sh
+/opt/eyemfa/bin/uninstall.sh --purge
+```
+
+Removes the store **and** the seed key. Nothing is recoverable afterwards, which is
+the point.
+
+### 3c. Remove the VIB — needs a reboot, and the order matters
+
+The tardisk stays busy while **any** long-lived PAM consumer has the module mapped,
+and restarting hostd is not enough. So the module must be absent across a boot:
+
+```sh
+/opt/eyemfa/bin/uninstall.sh --purge      # clears the PAM line AND the boot hook
+/sbin/auto-backup.sh                       # persist it, or the hook returns at boot
+reboot
+
+# after it comes back
+esxcli software vib remove -n eyemfa
+rm -rf /opt/eyemfa                         # VIB removal leaves empty dirs behind
+/sbin/auto-backup.sh
+```
+
+Skipping `auto-backup.sh` before the reboot is the usual mistake: the boot hook
+re-adds the PAM line, something authenticates, the tardisk is pinned again, and the
+removal fails with `Device or resource busy`.
+
+The same dance applies to **upgrading** the module, for the same reason.
+
+---
+
+## 4. If you are locked out
+
+Escalating. Try in order — 4.1 resolves almost everything.
+
+### 4.0 Break-glass account, or a bypass code
+
+If you set up a [break-glass account](#15-break-glass-account--set-this-up-at-install-time),
+use it — that is what it is for.
+
+Otherwise: at any `Verification code:` prompt, type one of the 10 bypass codes
+
+from enrolment instead of a TOTP code. Single-use. Bypass codes work **even while
+TOTP is throttled**, which is deliberate: a flood of wrong codes must not be able to
+lock you out.
+
+### 4.1 Disarm over SSH (~30 seconds)
+
+**Neither MFA layer covers public-key non-interactive SSH.** That accepted gap is
+your emergency channel:
+
+```sh
+ssh -i <key> root@<esxi> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally"
+```
+
+Effective on the next login, no reboot, no service restart.
+
+Two things that will trip you up:
+
+- **Use the `ssh host 'cmd'` form.** An interactive `ssh root@<esxi>` triggers
+  layer 2 (the profile prompt) and will ask you for a code. The one-shot command
+  form does not.
+- **That disarms it only until the next boot.** The boot hook re-applies the PAM
+  line. For a durable disarm, also remove the hook and persist:
+
+```sh
+ssh -i <key> root@<esxi> "sed -i '/eye-mfa begin/,/eye-mfa end/d' /etc/rc.local.d/local.sh; \
+                          sed -i '/eye-mfa begin/,/eye-mfa end/d' /etc/profile.local; \
+                          /sbin/auto-backup.sh"
+```
+
+Or just run the uninstaller the same way:
+
+```sh
+ssh -i <key> root@<esxi> '/opt/eyemfa/bin/uninstall.sh'
+```
+
+### 4.2 The Web UI is still available
+
+The Host Client is **not** second-factored (hostd cannot load the module), so
+`https://<esxi>/` with the root password still works. It gives no shell, but it is
+enough to confirm the host is alive and to look at logs.
+
+### 4.3 Full restore — no guest login required
+
+**Only available if ESXi is nested or virtualised.** Reverting the VM snapshot you
+took in [§0](#0-take-a-restore-point-first) never touches the guest's login path, so
+it is the one recovery that cannot itself be locked out. Revert it from the
+hypervisor (`vmrun revertToSnapshot`, `virsh snapshot-revert`, vCenter — whatever is
+hosting it).
+
+On physical hardware there is no equivalent step, and the honest answer is that you
+are down to [§4.0](#40-break-glass-account-or-a-bypass-code) and
+[§4.1](#41-disarm-over-ssh-30-seconds) — which is why both of those must be set up
+and *tested* before you enforce anything.
+
+**Know what a revert costs:**
+
+- It restores the whole VM disk, so **anything on the datastore is lost** — including
+  `/vmfs/volumes/<ds>/eye-mfa/` (the enrolment secrets) and anything else living
+  there. Where OSDATA is a partition of the same virtual disk — the usual nested
+  case — the seed key rolls back with it, so you land on a matching key/store pair,
+  or on no MFA at all if the snapshot predates the install.
+- **Anyone else's in-flight work on that host goes with it.** Prefer your own
+  pre-change snapshot over a shared baseline.
+
+### 4.4 What will *not* save you
+
+- **The DCUI / physical console is gated too.** It traverses the same PAM stack, so
+  if root is enrolled and you have no code, the console will refuse you as well.
+  A break-glass account or a bypass code works there; nothing else does. Exempting
+  the console instead was considered and rejected: PAM cannot distinguish a
+  physically-attended console from an iLO/iDRAC virtual console, so it would hand
+  anyone with BMC credentials an MFA-free root shell.
+- Removing the VIB does not help while the PAM line still references it — and you
+  cannot remove the VIB without a reboot anyway. **Always fix the PAM config, not
+  the package.** The config is hot-editable; the package is not.
+
+---
+
+## 5. Failure modes worth recognising
+
+| Symptom | Cause |
+| --- | --- |
+| "Invalid code" but the code looks right | Clock drift, or replay protection. If the authenticator runs ahead, a future counter may have been accepted, which correctly blocks the current window for up to ~60 s. Wait for the next code; fix NTP. |
+| AD users cannot SSH but can use the Web UI | The known AD issue — unenrolled domain users are denied. See the design doc. |
+| Prompted twice on one login | The `EYE_MFA_PASSED` flag did not propagate. Check `pam_putenv` succeeded in `syslog.log`. |
+| MFA silently stopped enforcing after a reboot | Either the boot hook did not run — expected under secure boot, where `profile.local` and `rc.local.d` are both skipped — or the seed key was lost, so sealed seeds no longer decrypt and verification fails open. `esximfa status` distinguishes them. |
+| `esximfa status` shows `key: ... is missing` | The seed key is gone. Sealed seeds cannot be decrypted and MFA is **failing open**. If it went missing across a reboot, check it is on OSDATA and not `/etc` — `/etc` does not persist new files. See [§2.5](#25-the-seed-key--back-it-up-now). |
+| `Verification code:` then `WARNING: MFA verification error — second factor NOT enforced` | Layer 2 saw rc 3 from the helper: an internal error, so it failed open. Almost always the seed key — run `esximfa status`. Other causes: the store unreadable, or no datastore matched by `find_store_dir()`. |
+| Sealed seeds fail to decrypt after a restore | The store and the key came back from different points in time — a datastore-only restore while the boot device was untouched, or someone deleted the key and a later `enroll` generated a fresh one. Restore the matching key from your off-host copy, or re-enrol. A full-VM snapshot revert is *not* a cause: it restores the whole disk, so key and store roll back together. |
+| `SEED` column says `plaintext` | Enrolled before sealing existed. Still works; run `esximfa migrate` to seal it. |
+| `vib install` fails `Device or resource busy` | The module is still mapped. See [§3c](#3c-remove-the-vib--needs-a-reboot-and-the-order-matters). |
+| `vib install` fails `[ValueError] ... unequal values of the 'payloads' attribute` | Same VIB version, different payload — the package is fine, the version just was not bumped. Rebuild with `VERSION=x.y.z ./build-vib.sh`. |
+| Installer exits `REFUSING: NTP is not enabled` | Working as intended. Enable NTP, or `--allow-unsynced`. |
+| ESXi suddenly unreachable, `Connection refused`/timeout | Check **your own path to the host** before anything else — VPN, tunnel, route, management VLAN. Confirm from the second route in [§0](#0-take-a-restore-point-first); the host is usually fine, and MFA cannot cause this (it refuses logins, it does not refuse connections). |
+
+---
+
+## 6. One-liner cheat sheet
+
+```sh
+# restore point, before anything (nested/virtualised host: snapshot the VM)
+
+# install
+esxcli software vib install -v /tmp/<file>.vib && /opt/eyemfa/bin/install.sh
+
+# PANIC: disarm now, from anywhere with the root key
+ssh -i <key> root@<esxi> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally"
+
+# PANIC: durable disarm
+ssh -i <key> root@<esxi> '/opt/eyemfa/bin/uninstall.sh'
+
+# PANIC: full rollback, no guest login needed (destroys datastore state)
+#   revert the VM snapshot from the hypervisor — nested/virtualised hosts only
+```

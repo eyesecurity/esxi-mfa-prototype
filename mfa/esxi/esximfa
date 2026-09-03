@@ -1,0 +1,816 @@
+#!/bin/python3
+"""esximfa — TOTP enrolment and verification for ESXi host logins.
+
+Runs ON the ESXi host (Python 3.11 is present; only the standard library is used,
+plus the vendored qrcode_mini). This is the single place the second factor is
+implemented: both the PAM module (layer 1) and the profile prompt (layer 2) call
+`esximfa verify` rather than reimplementing TOTP twice.
+
+Exit codes from `verify` are the contract with the PAM module:
+
+    0  accepted        code was a valid TOTP or an unused bypass code
+    1  rejected        wrong code
+    2  not enrolled    no secret for this user
+    3  internal error  store unreadable, clock unusable, etc.
+
+The distinction between 1 and 3 is what lets the module fail *closed* on a wrong
+code but *open* on its own malfunction — a broken store must not lock every
+account out of the host, including the console.
+
+Seeds are sealed at rest with a key held off the datastore; see the seed
+encryption section below. A missing or wrong key is an rc 3 (internal error), not
+an rc 1, so a lost key fails OPEN like any other malfunction — losing the key must
+not lock every account out of a host it can no longer authenticate.
+"""
+
+import base64
+import errno
+import getpass
+import glob
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import struct
+import sys
+import time
+
+STORE_DIRNAME = "eye-mfa"
+CONF_PATH = "/etc/eye-mfa/esximfa.conf"
+KEY_BASENAME = "seed.key"
+
+DEFAULTS = {
+    # TOTP steps of tolerance either side of now. 1 step = 30s. Keep small: every
+    # extra step widens the replay window for a shoulder-surfed code.
+    "TOTP_SKEW_STEPS": 1,
+    "TOTP_DIGITS": 6,
+    "TOTP_PERIOD": 30,
+    "BYPASS_CODE_COUNT": 10,
+    "ISSUER": "ESXi",
+    # Throttle TOTP guessing. The PAM module sits `requisite` ahead of pam_unix,
+    # so pam_tally2 never sees a wrong *code* — without this, a 6-digit secret is
+    # brute-forceable given enough connections. Deliberately applied to TOTP only:
+    # bypass codes stay usable while throttled, so an attacker cannot lock the
+    # real operator out by burning attempts (32^10 makes bypass codes themselves
+    # not worth guessing).
+    "THROTTLE_MAX_FAILS": 10,
+    "THROTTLE_WINDOW": 900,
+}
+
+
+# --- store location ----------------------------------------------------------
+
+def find_store_dir():
+    """The durable payload directory on a VMFS datastore.
+
+    /etc is a ramdisk rebuilt at every boot, so secrets cannot live there. ESXi
+    gives each mounted volume a friendly-name symlink beside its UUID directory;
+    match those and skip the installer-owned volumes.
+    """
+    override = os.environ.get("EYE_MFA_STORE_DIR")
+    if override:
+        return override
+    for path in sorted(glob.glob("/vmfs/volumes/*")):
+        name = os.path.basename(path)
+        if name.startswith("BOOTBANK") or name.startswith("OSDATA-"):
+            continue
+        if not os.path.islink(path) or not os.path.isdir(path):
+            continue
+        return os.path.join(path, STORE_DIRNAME)
+    raise RuntimeError("no VMFS datastore found for the MFA store")
+
+
+def store_path():
+    return os.path.join(find_store_dir(), "store.json")
+
+
+def load_conf():
+    conf = dict(DEFAULTS)
+    try:
+        with open(CONF_PATH) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k, v = k.strip(), v.strip().strip('"').strip("'")
+                if k in conf:
+                    conf[k] = int(v) if str(conf[k]).isdigit() else v
+    except OSError:
+        pass
+    return conf
+
+
+# --- store I/O ---------------------------------------------------------------
+
+def read_store():
+    try:
+        with open(store_path()) as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return {"users": {}}
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("store unreadable: %s" % exc)
+
+
+def write_store(data):
+    path = store_path()
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    os.chmod(d, 0o700)
+    tmp = path + ".tmp"
+    # Write-then-rename so a crash mid-write cannot leave a truncated store that
+    # would lock out every enrolled account.
+    with open(tmp, "w") as fh:
+        json.dump(data, fh, indent=2, sort_keys=True)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+class Lock:
+    """Crude exclusive lock via O_EXCL. Bypass-code consumption and replay
+    tracking are read-modify-write, so two concurrent logins must not interleave
+    and let the same code be spent twice."""
+
+    def __init__(self, timeout=5.0):
+        self.path = os.path.join(find_store_dir(), ".lock")
+        self.timeout = timeout
+        self.fd = None
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        deadline = time.time() + self.timeout
+        while True:
+            try:
+                self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                return self
+            except OSError as exc:
+                if exc.errno != errno.EEXIST:
+                    raise
+                # Reap a lock left behind by a killed process.
+                try:
+                    if time.time() - os.path.getmtime(self.path) > 30:
+                        os.unlink(self.path)
+                        continue
+                except OSError:
+                    pass
+                if time.time() > deadline:
+                    raise RuntimeError("could not acquire MFA store lock")
+                time.sleep(0.05)
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            os.close(self.fd)
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+        return False
+
+
+# --- seed encryption at rest -------------------------------------------------
+#
+# Why at all: the store lives on a VMFS datastore, and a datastore is reachable by
+# more than a host shell. hostd serves datastore files to the Host Client and to
+# /folder?dsName=... as root, so 0600 buys nothing there; the same LUN is usually
+# presented to every host in a cluster; and the storage underneath — SAN, an NFS
+# export, or in a nested lab the backing VMDK — can be read without authenticating
+# to ESXi at all. A plaintext seed read through any of those is a *permanent* MFA
+# bypass, because it mints valid codes forever. Sealing with a key kept off the
+# datastore defeats every one of those readers. It does NOT defend against someone
+# who already has root file access to the live host — they can take both files.
+# The full accounting is in docs/esxi-mfa-design.md.
+#
+# Why this construction: ESXi's Python has no `cryptography` module, there is no
+# pip on the host, and the project stays stdlib-only on purpose — the PAM module
+# execs this helper with a scrubbed PATH, so shelling out to openssl would add a
+# failure mode inside the auth path. The stdlib gives HMAC-SHA256, which is enough
+# for a standard composition: HMAC as a PRF in counter mode for the keystream, then
+# encrypt-then-MAC with an independent MAC key. Both subkeys are derived from the
+# nonce, so even a nonce repeat cannot produce keystream reuse under a shared key.
+
+ENC_VERSION = 1
+_KDF_ENC = b"eye-mfa/enc/v1"
+_KDF_MAC = b"eye-mfa/mac/v1"
+
+
+def find_key_dir():
+    """Where the seed key lives: persistent, local, and NOT a datastore.
+
+    /etc was the obvious choice and is WRONG. ESXi's /sbin/auto-backup.sh saves
+    only those files under /etc that carry a `.#<name>` visorfs marker:
+
+        find /etc -follow -type f -name '.#*' | sed -e 's,.#\\(.*\\),\\1,g'
+
+    and visorfs does not create a marker for a brand-new path — `/etc/profile.local`
+    has `.#profile.local`, a freshly created `/etc/eye-mfa/` has nothing. So a key
+    written there is never in state.tgz and is silently gone at the next reboot,
+    taking every sealed seed with it and failing MFA open. Measured on 8.0U3
+    build-24677879: key created, auto-backup run, reboot, key absent.
+
+    OSDATA is the right home:
+      * persistent across reboots (it holds scratch, logs and core dumps);
+      * a local system volume, not the shared VMFS LUN;
+      * hostd does not publish it as a datastore — `vim-cmd
+        hostsvc/datastore/listsummary` lists only the real datastores — so neither
+        the Host Client browser nor /folder?dsName=... can reach it.
+
+    Small-boot-device hosts (USB/SD, or under ~32 GB) have no OSDATA. /bootbank is
+    still persistent and still not a datastore, so it is the fallback — but ESXi
+    alternates bootbanks on upgrade, so a key there can be lost by an ESXi update.
+    Enrolment warns when that fallback is in use.
+    """
+    override = os.environ.get("EYE_MFA_KEY_DIR")
+    if override:
+        return override
+    for path in sorted(glob.glob("/vmfs/volumes/OSDATA-*")):
+        if os.path.isdir(path):
+            return os.path.join(path, STORE_DIRNAME)
+    if os.path.isdir("/bootbank"):
+        return os.path.join("/bootbank", STORE_DIRNAME)
+    raise RuntimeError("no persistent local volume found for the seed key — "
+                       "set EYE_MFA_KEY_DIR to one")
+
+
+def key_path():
+    override = os.environ.get("EYE_MFA_KEY_FILE")
+    if override:
+        return override
+    return os.path.join(find_key_dir(), KEY_BASENAME)
+
+
+def key_is_on_fallback():
+    """True when the key sits on /bootbank rather than OSDATA — worth saying out
+    loud, because an ESXi upgrade swaps bootbanks and can take it."""
+    try:
+        return key_path().startswith("/bootbank")
+    except RuntimeError:
+        return False
+
+
+def load_key():
+    """The 32-byte master key. Raises RuntimeError, which callers turn into rc 3."""
+    path = key_path()
+    try:
+        with open(path) as fh:
+            lines = fh.readlines()
+    except FileNotFoundError:
+        raise RuntimeError("seed encryption key %s is missing" % path)
+    except OSError as exc:
+        raise RuntimeError("cannot read %s: %s" % (path, exc))
+
+    for line in lines:
+        line = line.strip()
+        if not line.startswith("KEY_V1="):
+            continue
+        try:
+            raw = base64.b64decode(line.split("=", 1)[1], validate=True)
+        except (ValueError, TypeError) as exc:
+            raise RuntimeError("key %s is malformed: %s" % (path, exc))
+        if len(raw) != 32:
+            raise RuntimeError("key %s is %d bytes, expected 32" % (path, len(raw)))
+        return raw
+    raise RuntimeError("no KEY_V1 line in %s" % path)
+
+
+def create_key():
+    """Generate the key if absent. Returns (path, created).
+
+    Only ever called from enrolment paths. A `verify` that finds no key must fail
+    open and say so, never mint a fresh key — a new key cannot decrypt existing
+    seeds, so generating one there would quietly destroy every enrolment.
+    """
+    path = key_path()
+    if os.path.exists(path):
+        return path, False
+
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+        os.chmod(d, 0o700)
+    tmp = path + ".tmp"
+    # Created 0600 by open(), not chmod'ed afterwards: no window in which the key
+    # is world-readable.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write("# eye-mfa seed encryption key. Do NOT copy this to a datastore —\n")
+        fh.write("# keeping it off the datastore is the entire point.\n")
+        fh.write("#\n")
+        fh.write("# It lives on a persistent local volume (OSDATA) rather than /etc,\n")
+        fh.write("# because ESXi's auto-backup.sh does not persist new files in /etc.\n")
+        fh.write("# Lose it and every sealed seed is undecryptable — MFA then fails\n")
+        fh.write("# OPEN and each user must re-enrol. Keep an off-host copy.\n")
+        fh.write("KEY_V1=%s\n" % base64.b64encode(secrets.token_bytes(32)).decode())
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    return path, True
+
+
+def alert(msg):
+    """Best-effort syslog. The PAM module sends our stderr to /dev/null, so an
+    operator diagnosing a silent fail-open has nothing else to go on."""
+    try:
+        import syslog
+        syslog.openlog("esximfa", 0, syslog.LOG_AUTH)
+        syslog.syslog(syslog.LOG_CRIT, msg)
+        syslog.closelog()
+    except Exception:                                             # noqa: BLE001
+        pass
+
+
+def _subkeys(key, nonce):
+    return (hmac.new(key, _KDF_ENC + nonce, hashlib.sha256).digest(),
+            hmac.new(key, _KDF_MAC + nonce, hashlib.sha256).digest())
+
+
+def _keystream(ke, nonce, nbytes):
+    out = b""
+    counter = 0
+    while len(out) < nbytes:
+        out += hmac.new(ke, nonce + struct.pack(">I", counter), hashlib.sha256).digest()
+        counter += 1
+    return out[:nbytes]
+
+
+def _tag(km, nonce, aad, ct):
+    mac = hmac.new(km, digestmod=hashlib.sha256)
+    mac.update(struct.pack(">I", ENC_VERSION))
+    mac.update(nonce)
+    mac.update(struct.pack(">I", len(aad)))     # length-prefixed, so aad and ct
+    mac.update(aad)                             # cannot be shifted across the
+    mac.update(ct)                              # boundary to forge a match
+    return mac.digest()
+
+
+def encrypt_secret(key, user, secret_b32):
+    """Seal a TOTP seed into a JSON-serialisable envelope.
+
+    The username is authenticated but not encrypted, which stops an attacker who
+    can write the store from moving one account's sealed seed onto another: the tag
+    is bound to the name it was sealed under. Without that, anyone who had enrolled
+    once could copy their own known-seed blob over root's entry and then generate
+    root's codes.
+    """
+    nonce = secrets.token_bytes(16)
+    pt = secret_b32.encode()
+    ke, km = _subkeys(key, nonce)
+    ct = bytes(a ^ b for a, b in zip(pt, _keystream(ke, nonce, len(pt))))
+    return {
+        "v": ENC_VERSION,
+        "nonce": base64.b64encode(nonce).decode(),
+        "ct": base64.b64encode(ct).decode(),
+        "tag": base64.b64encode(_tag(km, nonce, user.encode(), ct)).decode(),
+    }
+
+
+def decrypt_secret(key, user, env):
+    """Recover a sealed seed. Raises RuntimeError on a wrong key or any tamper."""
+    try:
+        version = int(env.get("v", 0))
+        nonce = base64.b64decode(env["nonce"], validate=True)
+        ct = base64.b64decode(env["ct"], validate=True)
+        tag = base64.b64decode(env["tag"], validate=True)
+    except (KeyError, ValueError, TypeError) as exc:
+        raise RuntimeError("malformed sealed seed for %s: %s" % (user, exc))
+    if version != ENC_VERSION:
+        raise RuntimeError("sealed seed for %s has unsupported version %d"
+                           % (user, version))
+
+    ke, km = _subkeys(key, nonce)
+    # Authenticate before decrypting. A wrong key and an edited store are
+    # indistinguishable here, and both must stop us dead rather than yield a
+    # garbage seed that would look like an endless run of wrong codes.
+    if not hmac.compare_digest(_tag(km, nonce, user.encode(), ct), tag):
+        raise RuntimeError("sealed seed for %s failed authentication — wrong key, "
+                           "or the store was tampered with" % user)
+    return bytes(a ^ b for a, b in zip(ct, _keystream(ke, nonce, len(ct)))).decode()
+
+
+def entry_secret(user, entry):
+    """The plaintext seed for a store entry, sealed or legacy.
+
+    Legacy plaintext `secret` entries are still honoured: a host that enrolled
+    users before sealing existed must not lock them out on upgrade. `esximfa
+    migrate` seals them, and everything written from now on is sealed.
+    """
+    if "secret_enc" in entry:
+        return decrypt_secret(load_key(), user, entry["secret_enc"])
+    if "secret" in entry:
+        return entry["secret"]
+    raise RuntimeError("store entry for %s has no seed" % user)
+
+
+# --- TOTP --------------------------------------------------------------------
+
+def gen_secret(nbytes=20):
+    return base64.b32encode(secrets.token_bytes(nbytes)).decode().rstrip("=")
+
+
+def totp_at(secret_b32, counter, digits=6):
+    pad = "=" * (-len(secret_b32) % 8)
+    key = base64.b32decode(secret_b32 + pad, casefold=True)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return str(code % (10 ** digits)).zfill(digits)
+
+
+def verify_totp(secret_b32, code, conf, last_counter):
+    """Return the matched counter, or None.
+
+    Rejects any counter at or below last_counter: without that, a code observed
+    on the wire stays usable for the rest of its 30-second window.
+    """
+    period = int(conf["TOTP_PERIOD"])
+    digits = int(conf["TOTP_DIGITS"])
+    skew = int(conf["TOTP_SKEW_STEPS"])
+    now = int(time.time()) // period
+    for delta in range(-skew, skew + 1):
+        counter = now + delta
+        if last_counter is not None and counter <= last_counter:
+            continue
+        if hmac.compare_digest(totp_at(secret_b32, counter, digits), code):
+            return counter
+    return None
+
+
+# --- bypass codes ------------------------------------------------------------
+
+def gen_bypass_codes(n):
+    # Crockford-ish alphabet: no O/0/I/1 confusion when read off paper.
+    alpha = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    out = []
+    for _ in range(n):
+        raw = "".join(secrets.choice(alpha) for _ in range(10))
+        out.append(raw[:5] + "-" + raw[5:])
+    return out
+
+
+def hash_bypass(code, salt_hex):
+    norm = code.replace("-", "").replace(" ", "").upper().encode()
+    return hashlib.pbkdf2_hmac("sha256", norm, bytes.fromhex(salt_hex), 120000).hex()
+
+
+def try_consume_bypass(entry, code):
+    """Spend a matching unused bypass code. Caller holds the lock and writes."""
+    norm = code.replace("-", "").replace(" ", "").upper()
+    if len(norm) != 10:
+        return False
+    want = hash_bypass(norm, entry["bypass_salt"])
+    for rec in entry.get("bypass", []):
+        if rec.get("used"):
+            continue
+        if hmac.compare_digest(rec["hash"], want):
+            rec["used"] = True
+            rec["used_at"] = int(time.time())
+            return True
+    return False
+
+
+# --- commands ----------------------------------------------------------------
+
+def hostname():
+    # ESXi's /etc/hostname can carry a trailing dot when no domain is set, which
+    # would show up inside the authenticator entry name.
+    try:
+        with open("/etc/hostname") as fh:
+            name = fh.read().strip().rstrip(".")
+    except OSError:
+        name = (os.uname().nodename or "").rstrip(".")
+    return name or "esxi"
+
+
+def cmd_enroll(args):
+    conf = load_conf()
+    user = args[0] if args else "root"
+    force = "--force" in args
+    ascii_only = "--ascii" in args
+
+    # Before the lock: the key lives under /etc and has nothing to do with the
+    # store, and failing here must not leave a half-written store behind.
+    try:
+        key_file, key_created = create_key()
+        key = load_key()
+    except (OSError, RuntimeError) as exc:
+        print("error: cannot prepare the seed encryption key: %s" % exc, file=sys.stderr)
+        return 3
+
+    with Lock():
+        store = read_store()
+        if user in store["users"] and not force:
+            print("error: %s is already enrolled; pass --force to replace the secret" % user,
+                  file=sys.stderr)
+            print("       replacing invalidates the old authenticator entry and all bypass codes",
+                  file=sys.stderr)
+            return 1
+
+        secret = gen_secret()
+        salt = secrets.token_bytes(16).hex()
+        codes = gen_bypass_codes(int(conf["BYPASS_CODE_COUNT"]))
+        store["users"][user] = {
+            "secret_enc": encrypt_secret(key, user, secret),
+            "created": int(time.time()),
+            "last_counter": None,
+            "bypass_salt": salt,
+            "bypass": [{"hash": hash_bypass(c, salt), "used": False} for c in codes],
+        }
+        write_store(store)
+
+    host = hostname()
+    label = "%s:%s" % (host, user)
+    uri = ("otpauth://totp/%s?secret=%s&issuer=%s&algorithm=SHA1&digits=%d&period=%d"
+           % (label.replace(" ", "%20"), secret, host.replace(" ", "%20"),
+              int(conf["TOTP_DIGITS"]), int(conf["TOTP_PERIOD"])))
+
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import qrcode_mini
+
+    print()
+    print("=" * 66)
+    print(" MFA enrolment for %s@%s" % (user, host))
+    print("=" * 66)
+    print()
+    print(" Scan with Google Authenticator or Microsoft Authenticator:")
+    print()
+    print(qrcode_mini.render(qrcode_mini.encode(uri), ascii_only=ascii_only))
+    print()
+    print(" Cannot scan? Add an account manually, type 'Time based', secret:")
+    print()
+    print("     %s" % " ".join(secret[i:i + 4] for i in range(0, len(secret), 4)))
+    print()
+    print(" BYPASS CODES — each works once. Store them somewhere safe now;")
+    print(" they are hashed and cannot be shown again.")
+    print()
+    for i in range(0, len(codes), 2):
+        pair = codes[i:i + 2]
+        print("     %-14s   %s" % (pair[0], pair[1] if len(pair) > 1 else ""))
+    print()
+    print(" Verify before you log out:   esximfa test %s" % user)
+    print("=" * 66)
+    print()
+
+    # The key is the one piece of state that is NOT on the datastore, so it is also
+    # the one piece a datastore backup will not bring back.
+    if key_created:
+        print(" Seeds are sealed with a key kept off the datastore:")
+        print("     %s" % key_file)
+        if key_is_on_fallback():
+            print()
+            print(" WARNING: this host has no OSDATA volume, so the key is on")
+            print("          /bootbank. That persists across reboots, but ESXi")
+            print("          alternates bootbanks on upgrade and an update can lose")
+            print("          it. An off-host copy is not optional here.")
+        print(" Back it up off-host. Without it every enrolment must be redone.")
+        print()
+    return 0
+
+
+def cmd_verify(args):
+    """verify <user> <code>  — the contract used by the PAM module."""
+    if len(args) < 2:
+        print("usage: esximfa verify <user> <code>", file=sys.stderr)
+        return 3
+    user, code = args[0], args[1].strip()
+    conf = load_conf()
+    try:
+        with Lock():
+            store = read_store()
+            entry = store["users"].get(user)
+            if not entry:
+                return 2
+
+            # Resolve the seed up front. A seed we cannot decrypt is a malfunction,
+            # not a wrong code, so it has to end in rc 3 and let the caller fail
+            # OPEN — rc 1 would lock out every enrolled account on a host whose key
+            # went missing. A bypass code is still honoured on the way there: those
+            # are hashed independently of the encryption key, so they keep working
+            # precisely when the key is gone, which is when you need them most.
+            secret, seed_error = None, None
+            try:
+                secret = entry_secret(user, entry)
+            except RuntimeError as exc:
+                seed_error = str(exc)
+                alert("verify: seed unusable for %s: %s" % (user, seed_error))
+
+            now = int(time.time())
+            window = int(conf["THROTTLE_WINDOW"])
+            maxf = int(conf["THROTTLE_MAX_FAILS"])
+            fails = entry.get("fail_count", 0)
+            first = entry.get("fail_first", 0)
+            if fails and now - first > window:      # window elapsed: forget them
+                fails, first = 0, 0
+
+            throttled = fails >= maxf
+
+            if not throttled and secret is not None:
+                counter = verify_totp(secret, code, conf, entry.get("last_counter"))
+                if counter is not None:
+                    entry["last_counter"] = counter
+                    entry["fail_count"] = 0
+                    entry["fail_first"] = 0
+                    write_store(store)
+                    return 0
+
+            # Bypass codes are always checked, even while throttled — otherwise a
+            # flood of wrong codes would lock the real operator out of the host.
+            if try_consume_bypass(entry, code):
+                entry["fail_count"] = 0
+                entry["fail_first"] = 0
+                write_store(store)
+                return 0
+
+            # Not a wrong code — we never got to compare one. Return before the
+            # failure is counted, so a broken key cannot throttle the account too.
+            if seed_error:
+                print("esximfa: %s" % seed_error, file=sys.stderr)
+                return 3
+
+            entry["fail_count"] = fails + 1
+            entry["fail_first"] = first or now
+            write_store(store)
+            if throttled:
+                print("esximfa: TOTP throttled for %s (%d fails in %ds); "
+                      "use a bypass code" % (user, entry["fail_count"], window),
+                      file=sys.stderr)
+            return 1
+    except RuntimeError as exc:
+        print("esximfa: %s" % exc, file=sys.stderr)
+        return 3
+    except Exception as exc:                                  # noqa: BLE001
+        print("esximfa: internal error: %s" % exc, file=sys.stderr)
+        return 3
+
+
+def cmd_probe(args):
+    """probe <user> — is this account enrolled? 0 = yes, 2 = no, 3 = error.
+
+    Separate from `verify` on purpose. Callers need to distinguish "no seed" from
+    "wrong code" *before* prompting, and doing that by submitting a junk code to
+    verify would count against the throttle and lock the account out after a
+    handful of ordinary logins.
+    """
+    if not args:
+        return 3
+    try:
+        store = read_store()
+    except RuntimeError as exc:
+        print("esximfa: %s" % exc, file=sys.stderr)
+        return 3
+    return 0 if args[0] in store.get("users", {}) else 2
+
+
+def cmd_test(args):
+    user = args[0] if args else "root"
+    try:
+        code = getpass.getpass("Enter the current 6-digit code for %s: " % user)
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return 1
+    rc = cmd_verify([user, code])
+    print({0: "ACCEPTED", 1: "REJECTED", 2: "NOT ENROLLED", 3: "INTERNAL ERROR"}[rc])
+    return rc
+
+
+def cmd_status(args):
+    try:
+        store = read_store()
+    except RuntimeError as exc:
+        print("esximfa: %s" % exc, file=sys.stderr)
+        return 3
+    # install.sh and uninstall.sh both parse this exact first line to locate the
+    # store directory. Keep its shape.
+    print("store: %s" % store_path())
+
+    sealed = [u for u, e in store["users"].items() if "secret_enc" in e]
+    try:
+        load_key()
+        print("key:   %s (ok)" % key_path())
+        if key_is_on_fallback():
+            print("       (on /bootbank, not OSDATA — an ESXi upgrade can lose it)")
+    except RuntimeError as exc:
+        print("key:   %s" % exc)
+        if sealed:
+            print("       *** %d sealed seed(s) cannot be decrypted: MFA is FAILING "
+                  "OPEN ***" % len(sealed))
+            print("       restore the key, or unenrol and re-enrol those accounts")
+
+    if not store["users"]:
+        print("no users enrolled")
+        return 0
+    print("%-16s %-12s %-10s %-10s %s"
+          % ("USER", "ENROLLED", "BYPASS", "SEED", "LAST COUNTER"))
+    for user, e in sorted(store["users"].items()):
+        left = sum(1 for b in e.get("bypass", []) if not b.get("used"))
+        total = len(e.get("bypass", []))
+        when = time.strftime("%Y-%m-%d", time.gmtime(e.get("created", 0)))
+        seed = "sealed" if "secret_enc" in e else "plaintext"
+        print("%-16s %-12s %-10s %-10s %s"
+              % (user, when, "%d/%d" % (left, total), seed, e.get("last_counter")))
+    if len(sealed) != len(store["users"]):
+        print()
+        print("run `esximfa migrate` to seal the plaintext seed(s) above")
+    return 0
+
+
+def cmd_keypath(args):
+    """keypath — print the resolved seed key path.
+
+    Exists so install.sh and uninstall.sh do not hardcode a location that
+    find_key_dir() may resolve differently (OSDATA vs the /bootbank fallback vs an
+    EYE_MFA_KEY_DIR override).
+    """
+    try:
+        print(key_path())
+    except RuntimeError as exc:
+        print("esximfa: %s" % exc, file=sys.stderr)
+        return 3
+    return 0
+
+
+def cmd_migrate(args):
+    """migrate — seal any plaintext seeds still in the store.
+
+    Idempotent, and the upgrade path for a host that enrolled users before sealing
+    existed. Those entries keep working unsealed until this runs, so upgrading the
+    VIB never locks anyone out; this is the step that actually removes the
+    plaintext from the datastore.
+    """
+    try:
+        key_file, key_created = create_key()
+        key = load_key()
+    except (OSError, RuntimeError) as exc:
+        print("esximfa: cannot prepare the seed encryption key: %s" % exc,
+              file=sys.stderr)
+        return 3
+
+    try:
+        with Lock():
+            store = read_store()
+            plain = sorted(u for u, e in store["users"].items()
+                           if "secret_enc" not in e and "secret" in e)
+            for user in plain:
+                entry = store["users"][user]
+                plaintext = entry["secret"]
+                envelope = encrypt_secret(key, user, plaintext)
+                # Prove the round-trip before discarding the only copy of the seed.
+                # Enrolment has the installer's `esximfa test` gate to catch a bad
+                # seal; migration has no gate and is destructive, so it checks here.
+                if decrypt_secret(key, user, envelope) != plaintext:
+                    raise RuntimeError("seal/unseal mismatch for %s — refusing to "
+                                       "discard the plaintext seed" % user)
+                entry["secret_enc"] = envelope
+                del entry["secret"]
+            if plain:
+                write_store(store)
+    except (OSError, RuntimeError) as exc:
+        print("esximfa: %s" % exc, file=sys.stderr)
+        return 3
+
+    if not plain:
+        print("nothing to do: no plaintext seeds in %s" % store_path())
+    else:
+        print("sealed %d seed(s): %s" % (len(plain), ", ".join(plain)))
+        print("key: %s — back it up off-host" % key_file)
+    return 0
+
+
+def cmd_unenroll(args):
+    if not args:
+        print("usage: esximfa unenroll <user>", file=sys.stderr)
+        return 1
+    user = args[0]
+    with Lock():
+        store = read_store()
+        if user not in store["users"]:
+            print("%s is not enrolled" % user, file=sys.stderr)
+            return 1
+        del store["users"][user]
+        write_store(store)
+    print("removed enrolment for %s" % user)
+    return 0
+
+
+def main(argv):
+    cmds = {
+        "enroll": cmd_enroll,
+        "verify": cmd_verify,
+        "probe": cmd_probe,
+        "test": cmd_test,
+        "status": cmd_status,
+        "keypath": cmd_keypath,
+        "migrate": cmd_migrate,
+        "unenroll": cmd_unenroll,
+    }
+    if len(argv) < 2 or argv[1] not in cmds:
+        print(__doc__.strip().splitlines()[0], file=sys.stderr)
+        print("\nusage: esximfa {%s} [args]" % "|".join(cmds), file=sys.stderr)
+        return 3
+    return cmds[argv[1]](argv[2:])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Login-path matrix for ESXi MFA. Runs on a machine with SSH access to the host.
+
+Drives real logins through a pty, because the behaviour that matters is what a
+PuTTY user actually sees, and because sshpass cannot be used here at all: layer 1
+prompts for the code *before* sshd prompts for the password, and sshpass only ever
+answers one prompt.
+
+Two subtleties this harness has to respect, both learned by getting them wrong:
+
+  * Codes must be generated against the ESXi host's clock, not this machine's.
+    A few seconds of skew is enough to land on counter N+1, and once a future
+    counter is accepted, replay protection correctly refuses everything up to it.
+
+  * One code is good for exactly one login, by design. Each test therefore waits
+    for a counter strictly greater than the store's last_counter before trying.
+    Reusing a window looks like a product failure and is not one.
+
+Seeds in the store are sealed, so generating a code needs the host's key as well as
+the store. The key path is asked of the helper (`esximfa keypath`) rather than
+hardcoded, since it resolves to OSDATA or the /bootbank fallback. Both are fetched
+over the same `ssh host 'cmd'` channel this harness already relies on, and the real
+helper is imported to do the unsealing rather than reimplementing it here.
+
+Usage:  ESXI_HOST=<host> ESXI_KEY=<root-ssh-key> ESXI_ROOTPW=<password> \
+            python3 test_login_matrix.py
+
+It logs in for real, repeatedly, as root. Point it at a host you can afford to
+lock out.
+"""
+
+import atexit
+import base64
+import hashlib
+import hmac
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pty
+import select
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+def _env(name, default=None):
+    """No baked-in host, key or password: this harness authenticates for real."""
+    val = os.environ.get(name, default)
+    if not val:
+        sys.exit("set %s — see the usage note at the top of this file" % name)
+    return val
+
+
+ESXI = _env("ESXI_HOST")
+KEY = _env("ESXI_KEY")
+PW = _env("ESXI_ROOTPW")
+STORE = _env("ESXI_STORE", "/vmfs/volumes/datastore1/eye-mfa/store.json")
+HELPER = "/opt/eyemfa/bin/esximfa"
+SSH_BASE = ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "LogLevel=ERROR"]
+
+results = []
+
+
+def esxi(cmd):
+    return subprocess.run(
+        ["ssh", "-i", KEY, "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
+         "-o", "LogLevel=ERROR", "root@" + ESXI, cmd],
+        capture_output=True, text=True).stdout.strip()
+
+
+def store_entry(user):
+    raw = esxi("cat %s 2>/dev/null" % STORE)
+    try:
+        return json.loads(raw)["users"].get(user)
+    except Exception:
+        return None
+
+
+def load_helper():
+    """Import the shipped helper so unsealing here matches the host exactly."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "..", "esxi", "esximfa")
+    loader = importlib.machinery.SourceFileLoader("esximfa_impl", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+MFA = load_helper()
+_host_key = []
+
+
+def host_key():
+    """The host's seed key, fetched once. Cached in a 0600 temp file, gone at exit.
+
+    This uses the same pubkey `ssh host 'cmd'` channel the harness already needs to
+    read the store, so it grants the test nothing it did not already have — but it
+    does put the key on this machine briefly, which is worth knowing.
+    """
+    if _host_key:
+        return _host_key[0]
+    # Ask the helper where the key is — it resolves to OSDATA, or /bootbank on a
+    # host with none, so hardcoding the path here would break on either.
+    text = esxi("cat $(%s keypath) 2>/dev/null" % HELPER)
+    if "KEY_V1=" not in text:
+        raise RuntimeError("could not read the seed key from %s — is MFA installed?"
+                           % ESXI)
+    fd, path = tempfile.mkstemp(prefix="eyemfa-key-")          # mkstemp is 0600
+    atexit.register(lambda: os.path.exists(path) and os.unlink(path))
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text + "\n")
+    os.environ["EYE_MFA_KEY_FILE"] = path
+    _host_key.append(MFA.load_key())
+    return _host_key[0]
+
+
+def seed_for(user, entry):
+    """Plaintext TOTP seed for a store entry, sealed or legacy plaintext."""
+    if "secret_enc" in entry:
+        return MFA.decrypt_secret(host_key(), user, entry["secret_enc"])
+    return entry["secret"]
+
+
+def totp(secret_b32, counter):
+    pad = "=" * (-len(secret_b32) % 8)
+    key = base64.b32decode(secret_b32 + pad, casefold=True)
+    d = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    off = d[-1] & 0x0F
+    return str((struct.unpack(">I", d[off:off + 4])[0] & 0x7FFFFFFF) % 10 ** 6).zfill(6)
+
+
+def fresh_code(user="root", timeout=70):
+    """A code valid on the ESXi clock and strictly newer than last_counter."""
+    e = store_entry(user)
+    if not e:
+        return "000000"
+    last = e.get("last_counter") or 0
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        counter = int(esxi("date -u +%s")) // 30
+        if counter > last:
+            return totp(seed_for(user, e), counter)
+        time.sleep(2)
+    raise RuntimeError("no fresh TOTP window within %ds" % timeout)
+
+
+def drive(label, argv, code_supplier, expect_session, post_login=None, timeout=75):
+    """Run a login through a pty, answering code and password prompts in any order."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvp(argv[0], argv)
+        os._exit(1)
+
+    buf = b""
+    pend = b""
+    nprompt = 0
+    sent_pw = False
+    sent_post = False
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        r, _, _ = select.select([fd], [], [], 1.0)
+        if not r:
+            continue
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        pend += chunk
+        low = pend.lower()
+
+        if b"verification code" in low:
+            nprompt += 1
+            time.sleep(0.5)
+            os.write(fd, (code_supplier() + "\n").encode())
+            pend = b""
+        elif b"password" in low and not sent_pw:
+            time.sleep(0.4)
+            os.write(fd, (PW + "\n").encode())
+            sent_pw = True
+            pend = b""
+        elif post_login and not sent_post and b"]" in pend and b"MARKER_IN" not in buf:
+            # reached a shell prompt: issue the marker command
+            time.sleep(0.5)
+            os.write(fd, (post_login + "\n").encode())
+            sent_post = True
+            pend = b""
+
+        if b"MARKER_IN" in buf:
+            time.sleep(0.4)
+            break
+
+    os.close(fd)
+    try:
+        os.waitpid(pid, 0)
+    except Exception:
+        pass
+
+    txt = buf.decode(errors="replace")
+    got = "MARKER_IN" in txt
+    ok = got == expect_session
+    results.append(ok)
+    print("  %-44s prompts=%d session=%-5s %s"
+          % (label, nprompt, got, "PASS" if ok else "FAIL"))
+    if not ok:
+        for line in txt.splitlines():
+            if line.strip():
+                print("        |", line.rstrip()[:110])
+    return ok
+
+
+CMD = "echo MARKER_IN; exit"
+PWAUTH = ["-o", "PreferredAuthentications=keyboard-interactive", "-o", "PubkeyAuthentication=no"]
+
+print("=== layer 1: password SSH (module prompts BEFORE sshd asks for the password) ===")
+drive("password login, correct code",
+      ["ssh", "-tt"] + SSH_BASE + PWAUTH + ["root@" + ESXI, CMD],
+      fresh_code, True)
+
+drive("password login, wrong code -> denied",
+      ["ssh", "-tt"] + SSH_BASE + PWAUTH + ["-o", "NumberOfPasswordPrompts=1",
+                                            "root@" + ESXI, CMD],
+      lambda: "000000", False, timeout=45)
+
+print()
+print("=== layer 2: pubkey interactive login shell (auth stack skipped entirely) ===")
+drive("pubkey interactive, correct code",
+      ["ssh", "-tt", "-i", KEY] + SSH_BASE + ["root@" + ESXI],
+      fresh_code, True, post_login="echo MARKER_IN; exit")
+
+drive("pubkey interactive, wrong code -> session closed",
+      ["ssh", "-tt", "-i", KEY] + SSH_BASE + ["root@" + ESXI],
+      lambda: "000000", False, post_login="echo MARKER_IN; exit", timeout=45)
+
+print()
+print("=== accepted gap: pubkey non-interactive is NOT covered ===")
+drive("pubkey ssh host 'cmd' (expected to succeed)",
+      ["ssh", "-i", KEY] + SSH_BASE + ["root@" + ESXI, CMD],
+      lambda: "000000", True, timeout=30)
+
+print()
+print("passed %d/%d" % (sum(results), len(results)))
+sys.exit(0 if all(results) else 1)

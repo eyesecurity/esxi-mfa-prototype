@@ -1,0 +1,177 @@
+# ESXi TOTP MFA
+
+A TOTP second factor for **ESXi host logins** — SSH, the physical console and the
+DCUI — prompted *inside the same session*, working with Google Authenticator and
+Microsoft Authenticator. ESXi ships no MFA of its own for host logins.
+
+> ## ⚠️ Research proof-of-concept — use at your own risk
+>
+> This is published **as-is, unsupported research**. It is not a product, it is not
+> officially supported by Eye Security, and there is **no warranty of any kind** —
+> see [LICENSE](LICENSE).
+>
+> Understand specifically what you are taking on:
+>
+> - **It is lab-proven, not production-proven.** Everything here was measured on one
+>   host — ESXi 8.0 Update 3, build-24677879, secure boot off. It has not been run at
+>   scale, across versions, or through an ESXi upgrade cycle.
+> - **It sits in the authentication path of your hypervisor.** A mistake here does
+>   not degrade a feature, it locks you out of the host — and the console and DCUI
+>   traverse the same PAM stack as SSH, so "walk to the machine" is *not* a way back
+>   in. Read [INSTALL.md](INSTALL.md) end to end, and set up the break-glass account
+>   *before* you enforce anything.
+> - **There is a known, unfixed blocker.** Do not install this on an AD-joined host:
+>   unenrolled domain users get locked out of SSH and the console while keeping the
+>   Web UI. See [Known gaps](#known-gaps).
+> - **It requires an unsigned VIB**, so it needs host acceptance level
+>   `CommunitySupported` and secure boot off. That is a security trade in itself.
+> - **You need to bring your own VIB packaging tool.** The one we built with is
+>   internal and is not published here. [INSTALL.md](INSTALL.md#step-1--package-the-vib)
+>   documents the exact payload layout and descriptor fields so you can package it
+>   with tooling of your own.
+>
+> **Why we are publishing it anyway:** ESXi is where ransomware crews end up, host
+> logins are the step they rely on, and there is no second factor available for
+> them. We think the approach has merit and that the findings underneath it — most
+> of which cost real debugging time — are worth more in the open than in a private
+> repo. Take the ideas, take the code, break it, improve it. Just do not mistake it
+> for something we will keep running for you.
+
+## Why it exists
+
+The ransomware pattern on ESXi is consistent: add a backdoor account or plant an SSH
+key, log in as root, drop a payload, encrypt `/vmfs/volumes`. A stolen or planted
+credential is the load-bearing step, and it is the one a second factor removes.
+
+## How it works
+
+ESXi's login machinery has exactly one writable hook point that every login passes
+through, plus a shell-profile hook. Both are needed, because neither alone is enough.
+
+```
+                     ┌─ password / keyboard-interactive ─→ LAYER 1  pam_esximfa.so
+  login attempt ─────┤                                      prompts, then marks the
+                     │                                       session as verified
+                     └─ publickey ──────────────────────→ (auth stack never runs)
+                                                              │
+                                       interactive login shell ↓
+                                                          LAYER 2  profile prompt
+                                                          fires only if unmarked
+```
+
+**Layer 1 — `pam_esximfa.so`**, the first rule of the `auth` stack in
+`/etc/pam.d/system-auth-tally`. Prompts `Verification code:` through the PAM
+conversation, verifies a TOTP or bypass code, and publishes `EYE_MFA_PASSED=1`.
+
+**Layer 2 — `mfa-profile.sh`**, sourced from `/etc/profile.local`. Fires only when
+that flag is absent. It exists because **OpenSSH never calls `pam_authenticate` for
+`publickey`**, so layer 1 is not invoked at all for key-based logins — and planting
+a key in `/etc/ssh/keys-root/authorized_keys` is a standard ESXi persistence step.
+MFA that only covered passwords would be defeated by a single file append.
+
+TOTP seeds are **sealed at rest** with a key held off the datastore (on OSDATA),
+because a datastore is readable by the Host Client browser, by other hosts on the
+same LUN, and at the storage layer — none of which involve a host shell. A plaintext
+seed taken that way is a permanent MFA bypass.
+
+## What it covers, and what it does not
+
+| Login path | Second factor? |
+| --- | --- |
+| Password SSH (and keyboard-interactive) | **yes** — layer 1 |
+| Physical console / DCUI | **yes** — layer 1 |
+| Public-key SSH, interactive shell | **yes** — layer 2 |
+| Public-key `ssh host 'cmd'`, `scp`, `sftp` | **no** — accepted gap, and your emergency channel |
+| Web UI / vSphere API | **no** — no prompt channel exists, and hostd cannot load the module |
+
+Unenrolled accounts — including one an attacker adds — are **refused** on SSH and
+the console, but **not** on the Web UI.
+
+## Start here
+
+| | |
+| --- | --- |
+| [**INSTALL.md**](INSTALL.md) | Step-by-step install, verification, and rollback. Start here. |
+| [**GOTCHAS.md**](GOTCHAS.md) | Everything ESXi does that will surprise you. Useful even if you never install this. |
+| [docs/esxi-mfa-design.md](docs/esxi-mfa-design.md) | Why this shape: threat coverage, the seed-sealing rationale, measured results. |
+| [docs/mfa-runbook.md](docs/mfa-runbook.md) | Day-to-day operation, uninstall, and lockout recovery. |
+| [mfa/README.md](mfa/README.md) | Component map. |
+
+## Status
+
+Measured on **ESXi 8.0 Update 3, build-24677879**, secure boot off, not domain-joined
+(`mfa/tests/test_login_matrix.py`, 5/5):
+
+| Path | Result |
+| --- | --- |
+| Password SSH, correct code | one `Verification code:` prompt, session opens |
+| Password SSH, wrong code | 3 retries, then denied |
+| Public-key interactive, correct code | layer 2 prompts, session opens |
+| Public-key interactive, wrong code | session closed |
+| Public-key `ssh host 'cmd'` | succeeds — the accepted gap, unchanged |
+
+Also verified by hand: Web UI logins unchanged; a simulated backdoor account refused
+on SSH but admitted to the Web UI; bypass codes consumed correctly (10/10 → 9/10);
+and the regression test that a public-key session never carries `EYE_MFA_PASSED`.
+
+## Known gaps
+
+Stated plainly, because the failure modes matter more than the feature.
+
+- **Do not install on an AD-joined host.** *Open, unfixed, and untested.* The
+  installer inserts its rule above ESXi's own domain-user carve-out
+  (`sufficient pam_succeed_if.so uid > 10000`), so unenrolled domain users are
+  denied on SSH and the console while still being admitted to the Web UI — an
+  inconsistent lockout of every AD admin, which the installer's safety gate will not
+  warn you about because it only proves that `root` can verify a code. The intended
+  fix (`exempt_uid_above=10000`) is described in
+  [the design doc](docs/esxi-mfa-design.md#domain-ad-users-are-blocked-if-unenrolled).
+- **Public-key `ssh host 'cmd'`, `scp` and `sftp` bypass both layers.** Accepted
+  deliberately: closing it means denying public-key auth at the `account` phase,
+  which breaks key-based automation. It is also, usefully, the emergency channel
+  that lets you disarm MFA when something goes wrong.
+- **The Web UI / vSphere API is password-only**, including for unenrolled accounts.
+  Closing it needs a *signed* VIB installing into `/lib/security`.
+- **Secrets live on the host.** Root can read the seed store and the key, and forge
+  codes. This defends against stolen credentials, not against an already-rooted host.
+- **`root` is a shared account**, so its seed is shared by everyone who uses it.
+- **Under secure boot, layer 2 does not run at all** (`/etc/profile.local` is
+  skipped) and the boot-time re-apply does not happen — so MFA silently stops
+  enforcing after a reboot.
+- **The installer's safety gate only proves `root` can verify a code**, then enforces
+  for every account.
+- **A reboot without the boot hook fails open.** Safer than lockout, but it means a
+  reboot is a security event worth alerting on.
+
+## Layout
+
+```
+mfa/esxi/pam_esximfa.c     layer 1 — the PAM module (C; VIB-delivered)
+mfa/esxi/mfa-profile.sh    layer 2 — the login-shell prompt
+mfa/esxi/esximfa           enrol / verify / status / migrate, seed sealing, QR
+mfa/esxi/qrcode_mini.py    pure-Python QR encoder (ESXi has no qrcode module)
+mfa/esxi/install.sh        wiring, with the safety gate; --boot re-applies at boot
+mfa/esxi/uninstall.sh      removes enforcement; --purge also deletes secrets + key
+mfa/build-vib.sh           compile + package (needs your own VIB packaging tool)
+mfa/tests/                 QR decode, seed-sealing unit tests, login-path matrix
+docs/                      design rationale and operational runbook
+```
+
+Nothing here needs anything outside ESXi's own stdlib: Python 3.11 and busybox are
+already on the host, and the helper is stdlib-only on purpose — there is no pip on
+ESXi, and the PAM module execs the helper with a scrubbed `PATH`.
+
+## Support and contributions
+
+**There is no support.** Issues and pull requests may go unanswered; treat this as a
+published artefact rather than a maintained project. If you fork it and take it
+somewhere better, we would genuinely like to hear about it.
+
+If you find a security problem *in this code*, please open an issue describing it —
+there is no private disclosure channel for a proof-of-concept, and anyone deploying
+it should be able to see the finding.
+
+## License
+
+[Apache License 2.0](LICENSE). Note the disclaimer of warranty in section 7 — it is
+not boilerplate here, it is the point.
