@@ -53,9 +53,9 @@ On the **host**:
   ```sh
   esxcli software acceptance set --level=CommunitySupported
   ```
-- **Remote syslog configured.** Both MFA layers report to syslog and nothing else.
-  With no remote target, the evidence lives only on the host you are trying to
-  protect.
+- (Optional) **Remote syslog configured.** Both MFA layers report to syslog and
+  nothing else. With no remote target, the evidence lives only on the host
+  you are trying to protect.
 
   ```sh
   esxcli system syslog config set --loghost='tcp://<your-syslog-host>:514'
@@ -77,16 +77,11 @@ On the **build machine** (a Linux box — ESXi has no compiler):
 - `python3`
 - nothing else: the VIB packager (`mfa/mkvib.py`) is bundled and stdlib-only.
 
-### Take a restore point
+### Create a break-glass account
 
-If ESXi is nested or virtualised, snapshot the VM. A hypervisor-level snapshot is the
-one escape hatch that **cannot be locked out**, because reverting it needs no guest
-login at all.
-
-On physical hardware you have no equivalent, so lean harder on the break-glass
-account in [Step 7](#step-7--create-a-break-glass-account) and on the public-key
-channel above. Back up the host configuration as well — it will not undo a PAM
-lockout on its own, but you want it anyway:
+On physical hardware it is wise to create the break-glass account in [Step 7](#step-7--create-a-break-glass-account)
+and consider the public-key channel above. Back up the host configuration as
+well — it will not undo a PAM lockout on its own, but you want it anyway:
 
 ```sh
 vim-cmd hostsvc/firmware/backup_config
@@ -265,7 +260,7 @@ Useful flags:
 | `--boot` | Re-apply config only. This is what the boot hook calls; you do not run it by hand except after an upgrade. |
 
 A staged rollout is worth the extra step: install `--mode=optional`, confirm prompts
-appear and codes verify on every path you care about, then promote.
+appear and codes verify on every path you care about, then promote using `--mode=requisite`.
 
 ---
 
@@ -297,7 +292,15 @@ would mint valid codes forever. The flip side is the thing you have to plan for:
 ```sh
 # copy it off-host, beside the bypass codes
 ssh -i <key> root@<esxi-host> 'cat $(/opt/eyemfa/bin/esximfa keypath)'
+
+# the config sits in the same directory and is security policy — take it too
+ssh -i <key> root@<esxi-host> 'cat $(/opt/eyemfa/bin/esximfa confpath)'
 ```
+
+The key does double duty: it seals the seeds *and* authenticates the store as a
+whole, so an edit made by anything that does not hold it is refused. That is what
+stops the datastore being a write channel into the MFA's own state — the Host Client
+datastore browser and `/folder?dsName=…` are served by hostd as root.
 
 Do **not** relocate it to `/etc`. That was tried and it silently breaks:
 `auto-backup.sh` only persists `/etc` files carrying a `.#<name>` visorfs marker, a
@@ -323,9 +326,13 @@ Then check the state of things:
 esximfa status
 ```
 
-Expect a `store:` line, `key: /vmfs/volumes/OSDATA-<uuid>/eye-mfa/seed.key (ok)`,
-and `sealed` in the SEED column for every enrolled user. If SEED says `plaintext`,
-run `esximfa migrate`.
+Expect a `store:` line, a `conf:` line, `key: … (ok)`, `tag: authenticated by the
+seed key`, and `sealed` in the SEED column for every enrolled user. If SEED says
+`plaintext`, or the tag is `MISSING`, run `esximfa migrate`.
+
+A tag reported as **INVALID** means the store was modified by something that does
+not hold the key. That is an incident rather than a fault — logins are refused,
+which is deliberate — and it should not happen on a fresh install.
 
 Verify the paths you actually depend on, not just the one you are sitting in:
 
@@ -378,9 +385,13 @@ interactive shell.
 the PAM line correctly:
 
 ```sh
-# /vmfs/volumes/<datastore>/eye-mfa/esximfa.conf
+# $(esximfa confpath) — normally /vmfs/volumes/OSDATA-<uuid>/eye-mfa/esximfa.conf
+# NOT on the datastore: that file is writable through hostd without a host shell.
 EXEMPT_USERS=vpxuser,dcui,breakglass
 ```
+
+Account names only — the installer rejects anything else, because PAM splits this
+value into module arguments.
 
 ```sh
 /opt/eyemfa/bin/install.sh --boot
@@ -438,8 +449,11 @@ accounts are *denied* on SSH and the console — that is deliberate (it is what 
 an attacker-created backdoor account useless), but it applies just as much to a
 colleague you forgot.
 
-Configuration lives at `/vmfs/volumes/<datastore>/eye-mfa/esximfa.conf`. **Edit that
-copy**, not `/etc/eye-mfa/`, which is a ramdisk rebuilt from it at every boot.
+Configuration lives beside the seed key — `esximfa confpath` prints the path,
+normally `/vmfs/volumes/OSDATA-<uuid>/eye-mfa/esximfa.conf`. **Edit that copy**, not
+`/etc/eye-mfa/`, which is a ramdisk rebuilt from it at every boot. It is not on the
+datastore on purpose: `EXEMPT_USERS` is policy, and a datastore is writable through
+hostd without a host shell.
 
 | Setting | Default | Notes |
 | --- | --- | --- |
@@ -449,7 +463,9 @@ copy**, not `/etc/eye-mfa/`, which is a ramdisk rebuilt from it at every boot.
 | `BYPASS_CODE_COUNT` | `10` | |
 | `THROTTLE_MAX_FAILS` | `10` | Wrong-code attempts before TOTP is throttled. Bypass codes stay usable while throttled, on purpose. |
 | `THROTTLE_WINDOW` | `900` | Seconds. |
-| `EXEMPT_USERS` | `vpxuser,dcui` | Layer 1 only — see [Step 7](#step-7--create-a-break-glass-account). |
+| `EXEMPT_USERS` | `vpxuser,dcui` | Layer 1 only — see [Step 7](#step-7--create-a-break-glass-account). Account names only; anything else is rejected. |
+| `ON_TAMPER` | `deny` | What to do when the store is not authenticated by the seed key. `deny` refuses logins; `allow` downgrades to a fail-open, for hosts where lockout is the greater risk. |
+| `ALLOW_PLAINTEXT_SEEDS` | `0` | Honour pre-sealing plaintext seeds. Off, because a plaintext entry needs no key to write. `esximfa migrate` is the upgrade path. |
 
 ---
 

@@ -133,9 +133,11 @@ itself needs only stdlib (`hmac`, `hashlib`, `base64`, `struct`).
 `/etc` is a ramdisk and is rebuilt on every boot, so nothing durable lives there.
 
 ```
-/vmfs/volumes/<datastore>/eye-mfa/     durable: sealed seeds, bypass hashes, replay state
+/vmfs/volumes/<datastore>/eye-mfa/     durable: sealed seeds, bypass hashes, replay state,
+                                       authenticated by a subkey of the seed key
 /vmfs/volumes/OSDATA-<uuid>/eye-mfa/   seed encryption key — persistent, local, not a datastore
 /opt/eyemfa/lib/pam_esximfa.so         VIB-installed (survives reboot natively)
+<osdata>/eye-mfa/esximfa.conf          canonical config — NOT on the datastore
 /etc/eye-mfa/esximfa.conf              runtime config copy, rebuilt at boot
 /etc/pam.d/system-auth-tally           PAM line, re-applied at boot
 /etc/profile.local                     Layer 2 stanza, re-applied at boot
@@ -184,8 +186,9 @@ files_to_save=$(find /etc -follow -type f -name '.#*' | sed -e 's,.#\(.*\),\1,g'
 `/etc/profile.local` has a `.#profile.local`; `/etc/rc.local.d/` has `.#local.sh`. A
 freshly created `/etc/eye-mfa/` has **no markers at all**, because visorfs does not
 create one for a brand-new path — so nothing under it ever reaches `state.tgz`. This
-is the same reason `install.sh` regenerates `esximfa.conf` from the datastore at
-every boot instead of relying on `/etc` to keep it.
+is the same reason `install.sh` regenerates `esximfa.conf` at every boot instead of
+relying on `/etc` to keep it — from the key directory, not from the datastore, for
+the reason in [The config is not on the datastore either](#the-config-is-not-on-the-datastore-either).
 
 The failure mode is the bad one: the key vanishes on reboot, sealed seeds stop
 decrypting, and verification fails **open** — silently, unless something checks.
@@ -211,10 +214,11 @@ Enrolment and `esximfa status` both say so when the fallback is in use, and
 - Defeats every datastore-only reader in the table above — browser/`/folder`
   download, another cluster member, raw SAN/NFS, datastore backups, and offline
   VMDK inspection wherever the boot device differs from the datastore.
-- **Integrity, not just secrecy.** The envelope is authenticated and bound to the
-  account name, so someone who can *write* the datastore but lacks the key cannot
-  forge an enrolment, and cannot move one user's sealed seed onto another account to
-  harvest their codes.
+- **Moving a sealed seed between accounts.** The envelope is authenticated and
+  bound to the account name, so one user's sealed seed cannot be copied onto another
+  account to harvest their codes.
+- It does **not**, on its own, stop a store-writer from forging an enrolment. That
+  needed a second mechanism; see the next section.
 - Does **not** defend against anyone with root file access to the live host — they
   take both files. That remains the accepted gap; a root shell can also just delete
   the PAM line.
@@ -222,6 +226,105 @@ Enrolment and `esximfa status` both say so when the fallback is in use, and
   disk — the usual case on a nested or virtualised ESXi, where hypervisor-level
   access to the backing VMDK reaches both. On hardware with a separate boot device,
   the separation is real.
+
+### Sealing protected the read path and left the write path open
+
+Sealing the seeds was solved as a *confidentiality* problem: a datastore is
+readable by things that are not a host shell, so a plaintext seed taken that way is
+a permanent bypass. Every entry in the exposure table above is a **read**.
+
+The same table is a list of **write** channels, and that was missed. hostd serves
+datastore files as root in both directions — the Host Client datastore browser
+uploads, `/folder?dsName=…` accepts a PUT — so the store was editable by anyone who
+reached that channel, without a host shell, and the Web UI that grants it is
+deliberately password-only. Three edits each defeated the second factor completely,
+none of them needing the key:
+
+| Edit | Why it worked |
+| --- | --- |
+| Add a user entry with a plaintext `secret` | Legacy plaintext seeds were honoured on read, for upgrade compatibility. The attacker picks the seed, so they can generate its codes. |
+| Replace a sealed seed with a plaintext one | Same path, applied to an existing account — `root` included. |
+| Append a bypass-code hash | Bypass hashes are PBKDF2, deliberately independent of the seed key so they keep working when it is lost. That also meant anyone could compute one. |
+
+Subtler edits were available too: rolling `used` back on a spent bypass code, or
+resetting `last_counter` to make an observed code replayable.
+
+So the store is now **authenticated as a whole**, with an HMAC keyed by a subkey of
+the seed key (`eye-mfa/store/v1`, a separate domain from seed sealing), over the
+canonical serialisation of everything except the tag itself. Content the key did not
+produce is refused rather than believed, and the legacy plaintext read path is off
+by default (`ALLOW_PLAINTEXT_SEEDS=0`) since a plaintext entry needs no key to
+write.
+
+**This one fails closed, which is a deliberate exception.** Everywhere else a
+malfunction fails open, because lockout is the dominant risk. A store that fails
+authentication is not a malfunction — it is content somebody produced without the
+key — and failing open there would hand over exactly what the forgery was for. The
+helper returns a distinct rc 4 for it, both layers deny, and it is logged at
+`LOG_CRIT`. Three things make that safe to do:
+
+- **No key means "cannot verify", not "invalid".** A lost key still fails open, as
+  it always did. This matters because the key is on OSDATA: datastore write access
+  cannot produce the unverifiable state, only the invalid one.
+- **A missing tag is treated exactly like a wrong one.** Otherwise stripping the tag
+  would be a one-step downgrade back to an unauthenticated store. Hosts upgrading
+  from a version that predates this get their tag from `esximfa reseal`, which the
+  installer runs.
+- **The recovery routes do not go through the store.** Exempt accounts
+  short-circuit above the enrolment probe, public-key `ssh host 'cmd'` never enters
+  the auth stack, and the PAM line stays hot-editable. `ON_TAMPER=allow` reverses
+  the trade for an operator who rates lockout the greater risk.
+
+The residual cost is honest and worth stating: **someone who can write the datastore
+can now cause a denial of service** — corrupt the store and SSH and console logins
+are refused until an operator intervenes. That is the intended trade. They could
+previously have done worse, quietly.
+
+`esximfa reseal` refuses a store whose tag is present but wrong, unless `--force`.
+Blessing such a store is the laundering step for the whole attack, so it should not
+be a reflex; an absent tag is the upgrade case and reseals without argument.
+
+### The config is not on the datastore either
+
+`EXEMPT_USERS` is security policy, and the config file used to live beside the store
+on the datastore — writable through the same channel. Adding an account to the
+exempt list there was enough to exempt it from layer 1 at the next boot, and the
+boot hook copies the file into `/etc` unconditionally, so a reboot (available from
+the Host Client with the same stolen password) applied it.
+
+Layer 2 happened to catch the interactive case, because layer 1's exempt branch
+returns `PAM_SUCCESS` *without* publishing `EYE_MFA_PASSED` and layer 2 keeps its
+own hardcoded list and its own enrolment probe. But layer 2 only guards login
+shells: `ssh host 'cmd'`, `scp` and `sftp` under password auth traverse layer 1 and
+never reach it, so an exempted account still got arbitrary command execution and
+file transfer with no second factor.
+
+Two consequences, both now implemented:
+
+- **The canonical config moved to the key directory** — persistent, local, and not
+  published by hostd as a datastore. `install.sh` migrates an existing datastore
+  copy once and then deletes it, because a leftover writable file that looks
+  authoritative is its own hazard. Back the config up wherever the key is backed up;
+  on a host with no OSDATA the `/bootbank` fallback can be lost by an ESXi upgrade,
+  which reverts policy to the defaults — including dropping a break-glass account's
+  exemption.
+- **`EXEMPT_USERS` is validated before it reaches the PAM line.** It was
+  interpolated unquoted, and PAM splits module arguments on whitespace, so the value
+  was never confined to a list of names: `EXEMPT_USERS=vpxuser allow_unenrolled`
+  appended a module option that switched off the refusal of unenrolled accounts —
+  the property that makes an attacker-created account useless. Only
+  `[A-Za-z0-9_.,-]` is accepted now, and only the first matching line, since two
+  `EXEMPT_USERS=` lines produced a multi-line value that injected a second line into
+  a file in the authentication path of every service on the host.
+
+**And every numeric setting is clamped.** `TOTP_SKEW_STEPS` is the width of the
+accepted counter window; unbounded, it was a config-only bypass. At 100000 a code
+captured three days earlier still verified, and at 500000 a single random 6-digit
+guess matches something about 63% of the time. `THROTTLE_MAX_FAILS` set high
+disabled rate limiting outright. A malformed value was worse than either: the
+`int()` raised out of `load_conf`, which exited 1, and rc 1 is a *rejection* — so a
+typo in the config denied every enrolled account. Bad values are now reported and
+the default kept.
 
 **Construction.** ESXi's Python has no `cryptography` module, there is no pip on the
 host, and the PAM module execs the helper with a scrubbed `PATH` — so shelling out
@@ -262,6 +365,14 @@ Configurable, defaulting to:
 Exemption is by *account name*, not source IP. IP-based exemption was considered and
 rejected: it hands any attacker who reaches the host from an exempt address a
 complete bypass.
+
+The exempt list is read from the canonical config in the key directory, never from
+the datastore, and is validated as an account list before it is written into the PAM
+line — see [The config is not on the datastore either](#the-config-is-not-on-the-datastore-either).
+Note also that an exempt account is exempt from layer 1 on *every* path layer 1
+covers, including `ssh host 'cmd'` and `scp`, where layer 2 never runs. Exempting an
+account is granting a permanent, complete bypass; that is what a break-glass account
+is for, and why it should be the only one.
 
 Exempting the **console** was also considered and rejected. PAM cannot distinguish a
 physically-attended console from an iLO/iDRAC/IPMI virtual console — both present as
@@ -331,6 +442,12 @@ Additionally verified by hand:
   `pam_esximfa: DENY unenrolled user=backdoor2 svc=sshd`) **but succeeds on the Web
   UI** (`<fullName>sim`). This is the direct cost of not denying the Web UI.
 - **Bypass codes work at a real prompt** and are consumed (10/10 → 9/10).
+- **Store authentication holds against a writer without the key**
+  (`mfa/tests/test_store_integrity.py`, 39/39, runs anywhere): a forged plaintext
+  enrolment, a sealed seed swapped for a plaintext one, an injected bypass hash, an
+  un-spent bypass code and a rewound replay counter are all refused with rc 4,
+  while a lost key still fails open and `reseal`/`migrate` still carry an upgraded
+  host across.
 - **The pubkey flag regression test passes**: `EYE_MFA_PASSED=[]` in a pubkey
   session, so layer 2 is never skipped on that path.
 - **A pre-existing third-party hook in the same PAM file survived** install,
@@ -500,6 +617,14 @@ domain-joined, and the safety gate should cover more than `root`.
   which breaks key-based automation.
 - Secrets live on the host: root can read seeds and forge codes. MFA defends against
   stolen credentials, not an already-rooted host.
+- **Datastore write access is a denial of service.** The store is authenticated, so
+  it can no longer be forged — but it can be corrupted, and that refuses SSH and
+  console logins until an operator intervenes (`ON_TAMPER=allow` trades this back
+  for a fail-open). Recovery does not go through the store: break-glass account,
+  public-key `ssh host 'cmd'`, or deleting the PAM line.
+- An attacker who can delete the **key** as well as write the store gets a
+  fail-open, because "no key" has to remain "cannot verify" rather than "invalid".
+  That needs access beyond the datastore — which is why the key is on OSDATA.
 - `root` is a shared account, so its seed is shared by everyone who uses it.
 - Under secure boot, Layer 2 does not run at all (`profile.local` is skipped) and the
   boot re-apply does not happen.

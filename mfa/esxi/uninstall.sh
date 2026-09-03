@@ -64,6 +64,7 @@ fi
 # Resolve both locations before deleting anything.
 STORE_DIR=$("$HELPER" status 2>/dev/null | sed -n 's|^store: \(.*\)/store.json$|\1|p')
 KEY_FILE=$("$HELPER" keypath 2>/dev/null)
+CONF_FILE=$("$HELPER" confpath 2>/dev/null)
 
 rm -rf "$CONF_DIR" 2>/dev/null && log "removed $CONF_DIR"
 
@@ -72,6 +73,11 @@ if [ "$PURGE" = "1" ]; then
 	# The key is NOT under $CONF_DIR — it lives on OSDATA, so it has to be removed
 	# explicitly or --purge would leave the seed key behind after deleting the
 	# seeds it protects.
+	# The config sits in the same directory as the key, so remove it before the
+	# rmdir — otherwise --purge would leave the policy file behind.
+	if [ -n "$CONF_FILE" ] && [ -f "$CONF_FILE" ]; then
+		rm -f "$CONF_FILE" && log "purged config $CONF_FILE"
+	fi
 	if [ -n "$KEY_FILE" ] && [ -f "$KEY_FILE" ]; then
 		rm -f "$KEY_FILE" && log "purged seed key $KEY_FILE"
 		rmdir "$(dirname "$KEY_FILE")" 2>/dev/null
@@ -82,7 +88,8 @@ else
 	# into "everyone re-enrols".
 	log "NOTE: enrolment secrets kept at ${STORE_DIR:-<datastore>/eye-mfa}"
 	log "      seed key kept at ${KEY_FILE:-<osdata>/eye-mfa/seed.key}"
-	log "      re-run with --purge to delete both"
+	log "      config kept at ${CONF_FILE:-<osdata>/eye-mfa/esximfa.conf}"
+	log "      re-run with --purge to delete all three"
 fi
 
 # Persists the removals — and, on a non-purge run, the kept key.

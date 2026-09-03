@@ -141,13 +141,17 @@ This is the part that bites. `exempt=` only covers layer 1. Layer 2 has its own
 only in the PAM line gets refused an interactive shell — it would be treated as
 unenrolled and denied. Do both.
 
-**Layer 1** — set it in the config on the datastore, so the boot hook regenerates
-the PAM line correctly rather than reverting to the default:
+**Layer 1** — set it in the canonical config, so the boot hook regenerates the PAM
+line correctly rather than reverting to the default:
 
 ```sh
-# /vmfs/volumes/<datastore>/eye-mfa/esximfa.conf
+# $(esximfa confpath) — normally /vmfs/volumes/OSDATA-<uuid>/eye-mfa/esximfa.conf
 EXEMPT_USERS=vpxuser,dcui,breakglass
 ```
+
+Account names only (`[A-Za-z0-9_.,-]`): the installer rejects anything else and
+falls back to the default, because PAM splits this value into module arguments and
+an unvalidated one could append options of its own.
 
 ```sh
 /opt/eyemfa/bin/install.sh --boot      # re-writes the PAM line from the config
@@ -193,10 +197,12 @@ ssh breakglass@<esxi>          # expect NO code prompt, straight to a shell
 
 ### Known rough edge
 
-Needing to edit `profile.local` by hand is a wart. The clean fix is for
-`mfa-profile.sh` to read `EXEMPT_USERS` from `/etc/eye-mfa/esximfa.conf` instead of
-hardcoding its list — a small change, not yet made. Until then, follow both steps
-above.
+Needing to edit `profile.local` by hand is a wart, and the obvious fix — have
+`mfa-profile.sh` read `EXEMPT_USERS` from the config — is deliberately **not**
+made. Layer 2's independent, hardcoded list is what stopped an exempt-but-unenrolled
+account from getting an interactive shell back when the config was writable off-host;
+keeping the two lists independent keeps that property, at the cost of this manual
+step. Follow both steps above.
 
 **Integration untested end to end.** Both dependencies are verified individually
 (`$USER` in a login shell, the `case` guard under `ash`, and layer 1's exempt
@@ -208,17 +214,27 @@ exercised with MFA installed on a host.
 ## 2. Day-to-day
 
 ```sh
-esximfa status                  # who is enrolled, bypass codes left, seed key state
+esximfa status                  # enrolment, bypass codes, key and store-tag state
 esximfa enroll <user>           # new user (QR + 10 codes)
 esximfa enroll <user> --force   # re-enrol; invalidates old authenticator + codes
 esximfa test <user>             # prove a code verifies, changes nothing
 esximfa keypath                 # where the seed key lives
-esximfa migrate                 # seal any plaintext seeds; idempotent
+esximfa confpath                # where the canonical config lives
+esximfa migrate                 # seal plaintext seeds + authenticate the store
+esximfa reseal                  # (re)authenticate the store; upgrade path
 esximfa unenroll <user>         # NOTE: unenrolled accounts are DENIED on SSH/console
 ```
 
-Config lives at `/vmfs/volumes/<datastore>/eye-mfa/esximfa.conf` — **edit that copy**,
-not `/etc/eye-mfa/`, which is a ramdisk rebuilt from it at every boot.
+Config lives beside the seed key — `esximfa confpath` prints it, normally
+`/vmfs/volumes/OSDATA-<uuid>/eye-mfa/esximfa.conf`. **Edit that copy**, not
+`/etc/eye-mfa/`, which is a ramdisk rebuilt from it at every boot.
+
+It is deliberately **not** on the datastore. `EXEMPT_USERS` is security policy, and
+hostd serves datastore files to the Host Client browser and `/folder?dsName=…` as
+root, so a config kept there is writable by anyone who reaches that channel without
+a host shell — enough to exempt an account of their own at the next boot. Same
+reasoning as the key, so **back the config up with the key**. Details:
+[design doc](esxi-mfa-design.md#the-config-is-not-on-the-datastore-either).
 
 ---
 
@@ -241,7 +257,16 @@ backup will not bring back.**
 ```sh
 # copy it off-host, into the password manager beside the bypass codes
 ssh -i <key> root@<esxi> 'cat $(/opt/eyemfa/bin/esximfa keypath)'
+
+# the config lives in the same place and is policy, so take it too
+ssh -i <key> root@<esxi> 'cat $(/opt/eyemfa/bin/esximfa confpath)'
 ```
+
+The key also authenticates the **store**, not just the seeds inside it: a subkey of
+it signs the whole file, so content written by anything that does not hold the key
+is refused rather than believed. That is what closes datastore *write* access as a
+bypass — see the
+[design doc](esxi-mfa-design.md#sealing-protected-the-read-path-and-left-the-write-path-open).
 
 ### It is on OSDATA because `/etc` cannot hold it
 
@@ -272,9 +297,13 @@ locked out; you are unprotected, which is worse if unnoticed. Recover by re-enro
 
 ```sh
 esximfa status                          # confirm which accounts are affected
-esximfa unenroll <user>                 # then re-enrol, new QR + new bypass codes
-esximfa enroll <user>
+esximfa enroll <user> --force           # new QR + new bypass codes
 ```
+
+Use `enroll --force`, not `unenroll` then `enroll`: writing the store requires the
+key (the file has to come out authenticated), so `unenroll` returns rc 3 while the
+key is missing, whereas `enroll --force` mints a key if there is none and rewrites
+the entry sealed under it.
 
 Bypass codes still work while the key is missing — they are hashed independently.
 
@@ -301,8 +330,8 @@ would turn "secrets kept" into "everyone re-enrols" on the next install.
 /opt/eyemfa/bin/uninstall.sh --purge
 ```
 
-Removes the store **and** the seed key. Nothing is recoverable afterwards, which is
-the point.
+Removes the store, the seed key **and** the canonical config. Nothing is recoverable
+afterwards, which is the point.
 
 ### 3c. Remove the VIB — needs a reboot, and the order matters
 
@@ -425,6 +454,10 @@ and *tested* before you enforce anything.
 | AD users cannot SSH but can use the Web UI | The known AD issue — unenrolled domain users are denied. See the design doc. |
 | Prompted twice on one login | The `EYE_MFA_PASSED` flag did not propagate. Check `pam_putenv` succeeded in `syslog.log`. |
 | MFA silently stopped enforcing after a reboot | Either the boot hook did not run — expected under secure boot, where `profile.local` and `rc.local.d` are both skipped — or the seed key was lost, so sealed seeds no longer decrypt and verification fails open. `esximfa status` distinguishes them. |
+| `esximfa status` shows `tag: *** INVALID ***`, logins refused | The store was modified by something that does not hold the seed key — a forged enrolment, an injected bypass code, a rewound counter. **Treat it as an incident**, not a fault: the store is reachable from the Host Client datastore browser and `/folder?dsName=…`. Do not `reseal` it until you know what changed; get in with the break-glass account or `ssh -i <key> host 'cmd'`. |
+| `esximfa status` shows `tag: *** MISSING ***`, logins refused | The store carries no authentication tag. Expected exactly once, on a host upgraded from a version that predates store authentication — run `esximfa reseal` (the installer does this for you). Otherwise the tag was stripped, which is the same problem as the row above. |
+| `esximfa status` shows `seed: *** N unsealed plaintext seed(s) ***` | Enrolments that predate sealing. They are refused, because a plaintext seed needs no key to write. `esximfa migrate` seals them. |
+| Everyone denied right after editing the config | A malformed value no longer does this (bad values are reported and the default kept), but an `EXEMPT_USERS` the installer rejected will have fallen back to `vpxuser,dcui`, dropping a break-glass exemption. Check `grep pam_esximfa /etc/pam.d/system-auth-tally`. |
 | `esximfa status` shows `key: ... is missing` | The seed key is gone. Sealed seeds cannot be decrypted and MFA is **failing open**. If it went missing across a reboot, check it is on OSDATA and not `/etc` — `/etc` does not persist new files. See [§2.5](#25-the-seed-key--back-it-up-now). |
 | `Verification code:` then `WARNING: MFA verification error — second factor NOT enforced` | Layer 2 saw rc 3 from the helper: an internal error, so it failed open. Almost always the seed key — run `esximfa status`. Other causes: the store unreadable, or no datastore matched by `find_store_dir()`. |
 | Sealed seeds fail to decrypt after a restore | The store and the key came back from different points in time — a datastore-only restore while the boot device was untouched, or someone deleted the key and a later `enroll` generated a fresh one. Restore the matching key from your off-host copy, or re-enrol. A full-VM snapshot revert is *not* a cause: it restores the whole disk, so key and store roll back together. |

@@ -26,6 +26,12 @@ PAM_FILE=/etc/pam.d/system-auth-tally
 PROFILE_LOCAL=/etc/profile.local
 LOCAL_SH=/etc/rc.local.d/local.sh
 CONF_DIR=/etc/eye-mfa
+# The runtime copy. The canonical config lives beside the seed key on a persistent
+# local volume — NOT on the datastore. EXEMPT_USERS is security policy, and hostd
+# serves datastore files to the Host Client browser and /folder?dsName=... as root,
+# so a datastore-resident config is writable by anyone who reaches that channel
+# without ever holding a host shell. Ask the helper where it is (`esximfa
+# confpath`) rather than hardcoding, exactly as for the key.
 CONF=$CONF_DIR/esximfa.conf
 # The key that seals the TOTP seeds. Resolved by the helper rather than hardcoded:
 # it lives on OSDATA (persistent, local, and NOT published by hostd as a datastore,
@@ -126,25 +132,82 @@ warn_secure_boot() {
 write_conf() {
 	mkdir -p "$CONF_DIR" || die "cannot create $CONF_DIR"
 	chmod 0700 "$CONF_DIR"
+
+	canon=$("$HELPER" confpath 2>/dev/null)
+	[ -n "$canon" ] || die "cannot resolve the config path — no persistent local volume?"
+	canon_dir=$(dirname "$canon")
+
+	# One-time migration for hosts installed before the config moved off the
+	# datastore. The datastore copy is removed rather than left behind: leaving it
+	# would leave a writable file that looks authoritative.
 	store_dir=$("$HELPER" status 2>/dev/null | sed -n 's|^store: \(.*\)/store.json$|\1|p')
-	# The canonical config lives beside the store on the datastore so operator
-	# edits survive a reboot; /etc is a ramdisk and gets rebuilt.
 	if [ -n "$store_dir" ] && [ -f "$store_dir/esximfa.conf" ]; then
-		cp -f "$store_dir/esximfa.conf" "$CONF"
-	elif [ ! -f "$CONF" ]; then
-		cat > "$CONF" <<'EOF'
-# esximfa configuration. Edit the copy on the datastore beside store.json —
-# /etc is a ramdisk and this file is rebuilt from there at every boot.
+		if [ ! -f "$canon" ]; then
+			mkdir -p "$canon_dir" && chmod 0700 "$canon_dir"
+			if cp -f "$store_dir/esximfa.conf" "$canon"; then
+				chmod 0600 "$canon"
+				log "config: moved off the datastore to $canon"
+			fi
+		else
+			log "config: ignoring a stale datastore copy at $store_dir/esximfa.conf"
+		fi
+		rm -f "$store_dir/esximfa.conf" &&
+			log "config: deleted the datastore copy (it was writable off-host)"
+	fi
+
+	if [ ! -f "$canon" ]; then
+		mkdir -p "$canon_dir" || die "cannot create $canon_dir"
+		chmod 0700 "$canon_dir"
+		cat > "$canon" <<'EOF'
+# esximfa configuration — the canonical copy.
+#
+# It lives beside the seed key on a persistent local volume, NOT on a datastore.
+# EXEMPT_USERS below is security policy, and a datastore is writable through hostd
+# (Host Client datastore browser, /folder?dsName=...) without a host shell, so a
+# config kept there could be edited by an attacker to exempt an account of their
+# own at the next boot. Back this file up wherever you keep the key.
+#
+# /etc/eye-mfa/esximfa.conf is a copy, rebuilt from this file at every boot.
+# Numeric values are clamped to sane ranges by the helper.
 TOTP_SKEW_STEPS=1
 TOTP_DIGITS=6
 TOTP_PERIOD=30
 BYPASS_CODE_COUNT=10
 THROTTLE_MAX_FAILS=10
 THROTTLE_WINDOW=900
+# What to do if the enrolment store is not authenticated by the seed key:
+#   deny  — refuse logins (default; a forged store must not be believed)
+#   allow — downgrade to a fail-open, for hosts where lockout is the greater risk
+ON_TAMPER=deny
+# Accounts exempt from layer 1, comma-separated. Account names only — anything
+# else is rejected by the installer, because PAM splits this into module
+# arguments. Remember that layer 2 keeps its own list.
+#EXEMPT_USERS=vpxuser,dcui
 EOF
-		[ -n "$store_dir" ] && cp -f "$CONF" "$store_dir/esximfa.conf" 2>/dev/null
+		chmod 0600 "$canon"
 	fi
+
+	cp -f "$canon" "$CONF" || die "cannot write $CONF"
 	chmod 0600 "$CONF"
+}
+
+# A store that is not authenticated by the seed key means logins are being refused
+# (ON_TAMPER=deny), which is not a state to discover from user reports. Say it at
+# install time and at every boot.
+check_store_tag() {
+	tag=$("$HELPER" status 2>/dev/null | sed -n 's/^tag: *//p')
+	case "$tag" in
+	*"authenticated by the seed key"*)
+		[ "$BOOT" = "1" ] || log "store: authenticated" ;;
+	*MISSING*)
+		log "WARNING: the enrolment store carries NO authentication tag."
+		log "         Logins are refused while ON_TAMPER=deny. If this host"
+		log "         predates store authentication, run: esximfa reseal" ;;
+	*INVALID*)
+		log "WARNING: the enrolment store FAILED authentication — it was modified"
+		log "         by something that does not hold the seed key. Logins are"
+		log "         refused. Treat as an incident; see esximfa status." ;;
+	esac
 }
 
 # --- PAM ---------------------------------------------------------------------
@@ -164,9 +227,24 @@ patch_pam() {
 		ctl=$CTL_ENFORCE
 	fi
 
-	# sed, not tr: ESXi's busybox is built without tr(1).
-	exempt=$(sed -n 's/^EXEMPT_USERS=//p' "$CONF" 2>/dev/null | sed 's/"//g')
+	# sed, not tr: ESXi's busybox is built without tr(1). First match only — two
+	# EXEMPT_USERS lines would otherwise yield a multi-line value and inject a
+	# second line into a file that is in the authentication path of every service.
+	exempt=$(sed -n 's/^EXEMPT_USERS=//p' "$CONF" 2>/dev/null | sed 's/"//g' | sed -n '1p')
 	[ -n "$exempt" ] || exempt=$EXEMPT_DEFAULT
+
+	# Validate before it reaches the PAM line. PAM splits module arguments on
+	# whitespace, so an unvalidated value is not confined to being a list of
+	# names: `EXEMPT_USERS=x allow_unenrolled` would append a module option that
+	# switches off the refusal of unenrolled accounts — the property that makes an
+	# attacker-created account useless. Account names only.
+	case "$exempt" in
+	*[!A-Za-z0-9_.,-]*)
+		log "WARNING: EXEMPT_USERS contains characters that cannot appear in an"
+		log "         account list; ignoring it and using '$EXEMPT_DEFAULT'."
+		log "         Value was: $exempt"
+		exempt=$EXEMPT_DEFAULT ;;
+	esac
 
 	want="auth     $ctl  $MODULE exempt=$exempt tries=3"
 
@@ -243,6 +321,7 @@ install_boot_hook() {
 if [ "$BOOT" = "1" ]; then
 	write_conf
 	check_key
+	check_store_tag
 	patch_pam
 	patch_profile
 	exit 0
@@ -269,12 +348,15 @@ else
 	"$HELPER" enroll root || die "enrolment failed"
 fi
 
-# Seal any seed still held in plaintext — the upgrade path for a host that enrolled
-# users before sealing existed. Creates the key if enrolment did not, and is a no-op
-# once everything is sealed. Fail the install rather than enforce on a store we
-# could not seal.
-"$HELPER" migrate || die "could not seal the seed store"
+# Seals any seed still held in plaintext, and gives the store its authentication
+# tag. Both are upgrade paths: plaintext seeds predate sealing, an untagged store
+# predates store authentication, and neither is trusted at login time any more. It
+# refuses outright if the store carries an *invalid* tag — that is not an upgrade,
+# it is a store somebody edited without the key, and resealing it would launder the
+# change. Fail the install rather than enforce on a store we cannot vouch for.
+"$HELPER" migrate || die "could not seal and authenticate the seed store — see 'esximfa status'"
 check_key
+check_store_tag
 
 # The safety gate: prove a code verifies before anything is enforced.
 if [ "$ENFORCE_NOPROOF" = "1" ]; then
@@ -305,7 +387,9 @@ log "persisting /etc to state.tgz"
 echo
 echo "Installed. MFA mode: $MODE"
 echo
-echo "  Seeds are sealed at rest. Key: $(keyfile)"
+echo "  Seeds are sealed at rest, and the store is authenticated with the same"
+echo "  key, so content it did not produce is refused rather than believed."
+echo "  Key: $(keyfile)"
 echo "  It is deliberately NOT on the datastore, so a datastore backup, a Host"
 echo "  Client download or a SAN-level read cannot reach it — and equally, they"
 echo "  cannot restore it. Copy it off-host now:"
@@ -322,6 +406,11 @@ echo "  Known gap: pubkey 'ssh host \"cmd\"', scp and sftp are NOT covered."
 echo
 echo "  Verify now, from a SECOND session, before closing this one:"
 echo "      ssh root@<host>            # expect a Verification code: prompt"
+echo
+echo "  Config: $("$HELPER" confpath 2>/dev/null)"
+echo "  It is NOT on the datastore, deliberately — EXEMPT_USERS is policy, and a"
+echo "  datastore is writable through hostd without a host shell. Back it up with"
+echo "  the key."
 echo
 echo "  If anything goes wrong, disarm instantly with:"
 echo "      sed -i '/pam_esximfa/d' $PAM_FILE"

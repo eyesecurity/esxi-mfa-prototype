@@ -70,6 +70,14 @@ because a datastore is readable by the Host Client browser, by other hosts on th
 same LUN, and at the storage layer — none of which involve a host shell. A plaintext
 seed taken that way is a permanent MFA bypass.
 
+The same channels are *writable*, so the whole enrolment store is **authenticated**
+with a subkey of that key: a forged enrolment, a seed swapped for a plaintext one or
+an injected bypass code is refused rather than believed. The config lives beside the
+key for the same reason — `EXEMPT_USERS` is policy, and policy on a datastore is
+policy an attacker can edit. This is the one place the design fails *closed*; the
+reasoning, and the DoS it trades for, are in the
+[design doc](docs/esxi-mfa-design.md#sealing-protected-the-read-path-and-left-the-write-path-open).
+
 ## What it covers, and what it does not
 
 | Login path | Second factor? |
@@ -130,6 +138,11 @@ Stated plainly, because the failure modes matter more than the feature.
   Closing it needs a *signed* VIB installing into `/lib/security`.
 - **Secrets live on the host.** Root can read the seed store and the key, and forge
   codes. This defends against stolen credentials, not against an already-rooted host.
+- **Datastore write access is a denial of service.** The store cannot be forged, but
+  it can be corrupted, and that refuses SSH and console logins until an operator
+  intervenes. Deliberate: the alternative is believing a forged store. Recovery
+  never goes through the store — break-glass account, public-key `ssh host 'cmd'`,
+  or deleting the PAM line.
 - **`root` is a shared account**, so its seed is shared by everyone who uses it.
 - **Under secure boot, layer 2 does not run at all** (`/etc/profile.local` is
   skipped) and the boot-time re-apply does not happen — so MFA silently stops

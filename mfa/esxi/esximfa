@@ -12,6 +12,7 @@ Exit codes from `verify` are the contract with the PAM module:
     1  rejected        wrong code
     2  not enrolled    no secret for this user
     3  internal error  store unreadable, clock unusable, etc.
+    4  store untrusted the store is not authenticated by the seed key
 
 The distinction between 1 and 3 is what lets the module fail *closed* on a wrong
 code but *open* on its own malfunction — a broken store must not lock every
@@ -21,6 +22,18 @@ Seeds are sealed at rest with a key held off the datastore; see the seed
 encryption section below. A missing or wrong key is an rc 3 (internal error), not
 an rc 1, so a lost key fails OPEN like any other malfunction — losing the key must
 not lock every account out of a host it can no longer authenticate.
+
+rc 4 is the exception to failing open, and it exists because sealing the seeds
+protected them from being *read* off the datastore while leaving them open to being
+*written*. The store sits on a VMFS datastore, which hostd serves to the Host
+Client and to /folder?dsName=... as root, so anyone who reaches that channel — and
+the Web UI is deliberately password-only — could previously edit store.json to
+forge an enrolment, replace a sealed seed with a plaintext one, or inject a bypass
+code hash, none of which needs the key. So the whole store is now authenticated
+with a subkey of the seed key: content that the key did not produce is refused
+rather than believed. That fails CLOSED, deliberately, because failing open on a
+detected forgery would hand over exactly what the forgery was for. ON_TAMPER=allow
+reverses that trade for operators who rate lockout the greater risk.
 """
 
 import base64
@@ -37,7 +50,13 @@ import sys
 import time
 
 STORE_DIRNAME = "eye-mfa"
+# The runtime copy of the config. Regenerated at every boot from the canonical
+# copy, which lives beside the key on OSDATA — NOT on the datastore. See
+# conf_path() for why that move matters: EXEMPT_USERS and the tuning below are
+# security policy, and a datastore is writable through channels that never
+# involve a host shell.
 CONF_PATH = "/etc/eye-mfa/esximfa.conf"
+CONF_BASENAME = "esximfa.conf"
 KEY_BASENAME = "seed.key"
 
 DEFAULTS = {
@@ -56,7 +75,47 @@ DEFAULTS = {
     # not worth guessing).
     "THROTTLE_MAX_FAILS": 10,
     "THROTTLE_WINDOW": 900,
+    # What to do when the store is not authenticated by the seed key: `deny`
+    # refuses the login, `allow` downgrades it to an rc 3 fail-open. Default deny
+    # — a store the key did not produce is an attack signal, not a malfunction.
+    # Safe to configure here only because this file is not on the datastore.
+    "ON_TAMPER": "deny",
+    # Honour pre-sealing plaintext `secret` entries on read. Off by default: a
+    # plaintext entry needs no key, so accepting one lets anyone who can write the
+    # store choose a seed. `esximfa migrate` seals legacy entries; the installer
+    # runs it. Turn this on only to get a stalled upgrade moving, then migrate.
+    "ALLOW_PLAINTEXT_SEEDS": 0,
 }
+
+# Every numeric setting is clamped. Unbounded values are not a theoretical
+# problem: TOTP_SKEW_STEPS is the width of the accepted counter window, so a large
+# one makes a random 6-digit guess likely to match *something* (at 500000 a single
+# guess succeeds about 63% of the time), and a large THROTTLE_MAX_FAILS disables
+# rate limiting outright. Both would be config-only ways to defeat the second
+# factor.
+CONF_BOUNDS = {
+    "TOTP_SKEW_STEPS": (0, 10),
+    "TOTP_DIGITS": (6, 8),
+    "TOTP_PERIOD": (15, 120),
+    "BYPASS_CODE_COUNT": (1, 50),
+    "THROTTLE_MAX_FAILS": (1, 1000),
+    "THROTTLE_WINDOW": (1, 86400),
+    "ALLOW_PLAINTEXT_SEEDS": (0, 1),
+}
+
+CONF_CHOICES = {
+    "ON_TAMPER": ("deny", "allow"),
+}
+
+
+class TamperError(Exception):
+    """The store is not authenticated by the seed key.
+
+    Deliberately NOT a subclass of RuntimeError: RuntimeError is this module's
+    "malfunction, fail open" signal, and a forged store must never be routed into
+    that path. Every command that reads the store handles this explicitly, ahead of
+    its RuntimeError and Exception handlers.
+    """
 
 
 # --- store location ----------------------------------------------------------
@@ -86,39 +145,174 @@ def store_path():
 
 
 def load_conf():
+    """Read the runtime config, clamping anything out of range.
+
+    Nothing here is trusted blindly. A malformed number used to raise ValueError
+    straight out of this function, which surfaced as a Python traceback and an rc 1
+    — a rejection — so a single typo in the config locked out every enrolled
+    account. Bad values are now reported and the default kept.
+    """
     conf = dict(DEFAULTS)
     try:
         with open(CONF_PATH) as fh:
-            for line in fh:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                k, v = k.strip(), v.strip().strip('"').strip("'")
-                if k in conf:
-                    conf[k] = int(v) if str(conf[k]).isdigit() else v
+            lines = fh.readlines()
     except OSError:
-        pass
+        return conf
+
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip().strip('"').strip("'")
+        if k not in DEFAULTS:
+            continue
+        if isinstance(DEFAULTS[k], int):
+            try:
+                n = int(v)
+            except ValueError:
+                alert("conf: %s=%r is not a number, keeping %s"
+                      % (k, v, DEFAULTS[k]))
+                continue
+            lo, hi = CONF_BOUNDS[k]
+            if not lo <= n <= hi:
+                alert("conf: %s=%d is outside %d..%d, clamped" % (k, n, lo, hi))
+                n = max(lo, min(hi, n))
+            conf[k] = n
+        else:
+            choices = CONF_CHOICES.get(k)
+            if choices and v not in choices:
+                alert("conf: %s=%r is not one of %s, keeping %r"
+                      % (k, v, "|".join(choices), DEFAULTS[k]))
+                continue
+            conf[k] = v
     return conf
+
+
+def conf_path():
+    """The canonical config, beside the key on OSDATA — not on the datastore.
+
+    It started out next to the store on the datastore, because /etc is a ramdisk
+    and the file has to survive a reboot. OSDATA satisfies that too, and the
+    datastore does not satisfy something else: EXEMPT_USERS is security policy.
+    hostd serves datastore files to the Host Client browser and to
+    /folder?dsName=... as root, so a datastore-resident config is writable by
+    anyone who reaches that channel without ever holding a host shell — and the
+    Web UI is password-only by design. Adding an account to EXEMPT_USERS there was
+    enough to exempt it from layer 1 at the next boot.
+
+    So the canonical copy lives in the key directory, which hostd does not publish
+    as a datastore, and the datastore copy is gone. Same reasoning as the key
+    itself: back this up alongside it, and note that on a host with no OSDATA the
+    /bootbank fallback can be lost by an ESXi upgrade, which reverts the policy to
+    the defaults — including dropping a break-glass account's exemption.
+    """
+    override = os.environ.get("EYE_MFA_CONF_FILE")
+    if override:
+        return override
+    return os.path.join(find_key_dir(), CONF_BASENAME)
 
 
 # --- store I/O ---------------------------------------------------------------
 
-def read_store():
+def _store_tag(key, data):
+    """Authentication tag over the whole store, minus the tag itself.
+
+    Keyed with a subkey of the seed key so this is a distinct domain from seed
+    sealing: the same key cannot be made to produce a value that is valid in both
+    places. Canonical JSON (sorted keys, no whitespace) so the tag depends on
+    content rather than on formatting, and the serialisation is length-prefixed so
+    no two different stores share a tag input.
+    """
+    body = {k: v for k, v in data.items() if k != "mac"}
+    ser = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    mac = hmac.new(hmac.new(key, _KDF_STORE, hashlib.sha256).digest(),
+                   digestmod=hashlib.sha256)
+    mac.update(struct.pack(">I", STORE_MAC_VERSION))
+    mac.update(struct.pack(">I", len(ser)))
+    mac.update(ser)
+    return mac.hexdigest()
+
+
+def store_tag_state(data):
+    """'valid' | 'absent' | 'invalid' | 'unverifiable' (no key to check with)."""
+    try:
+        key = load_key()
+    except RuntimeError:
+        return "unverifiable"
+    mac = data.get("mac")
+    if not isinstance(mac, dict) or not mac.get("tag"):
+        return "absent"
+    try:
+        if int(mac.get("v", 0)) != STORE_MAC_VERSION:
+            return "invalid"
+    except (TypeError, ValueError):
+        return "invalid"
+    if hmac.compare_digest(str(mac["tag"]), _store_tag(key, data)):
+        return "valid"
+    return "invalid"
+
+
+def verify_store(data):
+    """Raise TamperError unless the store was written by a holder of the key.
+
+    No key means we cannot verify, and that has to stay a fail-open: losing the key
+    must not lock every account out of a host, which is the policy everywhere else
+    in this file. It is not an attacker-reachable state from the datastore, because
+    the key is on OSDATA — that placement is doing double duty now.
+
+    A missing tag is treated exactly like a wrong one. It has to be: otherwise
+    stripping the tag would be a one-step downgrade back to an unauthenticated
+    store. A host upgraded from a version that predates this gets its tag from
+    `esximfa reseal`, which the installer runs.
+    """
+    state = store_tag_state(data)
+    if state in ("valid", "unverifiable"):
+        return
+    if state == "absent":
+        raise TamperError(
+            "%s carries no authentication tag. If this host predates store "
+            "authentication, run `esximfa reseal`; otherwise the store has been "
+            "replaced by something that does not hold the seed key."
+            % store_path())
+    raise TamperError(
+        "%s failed authentication — it has been modified by something that does "
+        "not hold the seed key. Seeds, bypass codes and enrolment state in it "
+        "cannot be trusted." % store_path())
+
+
+def read_store(verify=True):
     try:
         with open(store_path()) as fh:
-            return json.load(fh)
+            data = json.load(fh)
     except FileNotFoundError:
         return {"users": {}}
     except (OSError, ValueError) as exc:
         raise RuntimeError("store unreadable: %s" % exc)
+    if not isinstance(data, dict) or not isinstance(data.get("users"), dict):
+        raise RuntimeError("store %s is malformed" % store_path())
+    if verify:
+        verify_store(data)
+    return data
 
 
 def write_store(data):
+    """Persist the store, authenticated.
+
+    Refuses to write without the key rather than writing an untagged store: an
+    untagged store is indistinguishable from a stripped one, so producing one here
+    would be a legitimate route to the state an attacker wants. The one caller that
+    can reach this without a key is bypass-code consumption during a key outage,
+    which handles the failure by accepting the code and logging that single-use
+    could not be recorded — in that state no second factor is being enforced
+    anyway.
+    """
+    key = load_key()                    # RuntimeError -> rc 3, as everywhere else
     path = store_path()
     d = os.path.dirname(path)
     os.makedirs(d, exist_ok=True)
     os.chmod(d, 0o700)
+    data["mac"] = {"v": STORE_MAC_VERSION, "tag": _store_tag(key, data)}
     tmp = path + ".tmp"
     # Write-then-rename so a crash mid-write cannot leave a truncated store that
     # would lock out every enrolled account.
@@ -193,8 +387,10 @@ class Lock:
 # nonce, so even a nonce repeat cannot produce keystream reuse under a shared key.
 
 ENC_VERSION = 1
+STORE_MAC_VERSION = 1
 _KDF_ENC = b"eye-mfa/enc/v1"
 _KDF_MAC = b"eye-mfa/mac/v1"
+_KDF_STORE = b"eye-mfa/store/v1"
 
 
 def find_key_dir():
@@ -390,16 +586,28 @@ def decrypt_secret(key, user, env):
     return bytes(a ^ b for a, b in zip(ct, _keystream(ke, nonce, len(ct)))).decode()
 
 
-def entry_secret(user, entry):
-    """The plaintext seed for a store entry, sealed or legacy.
+def entry_secret(user, entry, allow_plaintext=False):
+    """The plaintext seed for a store entry.
 
-    Legacy plaintext `secret` entries are still honoured: a host that enrolled
-    users before sealing existed must not lock them out on upgrade. `esximfa
-    migrate` seals them, and everything written from now on is sealed.
+    A sealed seed is authenticated and bound to the account name, so it can only
+    have come from a holder of the key. A legacy plaintext `secret` needs no key at
+    all, which makes honouring one a way for anyone who can write the store to
+    choose a seed and mint their own codes — so it is refused unless
+    ALLOW_PLAINTEXT_SEEDS is set. The upgrade path is `esximfa migrate`, which
+    seals legacy entries and which the installer runs; migrate reads the field
+    directly rather than through here.
     """
     if "secret_enc" in entry:
         return decrypt_secret(load_key(), user, entry["secret_enc"])
     if "secret" in entry:
+        if not allow_plaintext:
+            raise TamperError(
+                "the entry for %s holds an unsealed plaintext seed, which needs no "
+                "key and so cannot be trusted. Run `esximfa migrate` to seal "
+                "legacy enrolments, or set ALLOW_PLAINTEXT_SEEDS=1 to accept them "
+                "temporarily." % user)
+        alert("verify: accepting an UNSEALED plaintext seed for %s "
+              "(ALLOW_PLAINTEXT_SEEDS=1)" % user)
         return entry["secret"]
     raise RuntimeError("store entry for %s has no seed" % user)
 
@@ -500,7 +708,13 @@ def cmd_enroll(args):
         return 3
 
     with Lock():
-        store = read_store()
+        try:
+            store = read_store()
+        except TamperError as exc:
+            print("esximfa: %s" % exc, file=sys.stderr)
+            print("       refusing to enrol into a store that cannot be trusted",
+                  file=sys.stderr)
+            return 4
         if user in store["users"] and not force:
             print("error: %s is already enrolled; pass --force to replace the secret" % user,
                   file=sys.stderr)
@@ -591,7 +805,8 @@ def cmd_verify(args):
             # precisely when the key is gone, which is when you need them most.
             secret, seed_error = None, None
             try:
-                secret = entry_secret(user, entry)
+                secret = entry_secret(
+                    user, entry, allow_plaintext=bool(conf["ALLOW_PLAINTEXT_SEEDS"]))
             except RuntimeError as exc:
                 seed_error = str(exc)
                 alert("verify: seed unusable for %s: %s" % (user, seed_error))
@@ -620,7 +835,16 @@ def cmd_verify(args):
             if try_consume_bypass(entry, code):
                 entry["fail_count"] = 0
                 entry["fail_first"] = 0
-                write_store(store)
+                try:
+                    write_store(store)
+                except RuntimeError as exc:
+                    # No key, so the store cannot be authenticated and must not be
+                    # rewritten untagged. Accept the code anyway — bypass codes
+                    # exist for exactly this state — but say loudly that single-use
+                    # was not recorded.
+                    alert("verify: bypass code for %s accepted but NOT marked used "
+                          "(%s); it stays usable until the key is restored"
+                          % (user, exc))
                 return 0
 
             # Not a wrong code — we never got to compare one. Return before the
@@ -637,6 +861,13 @@ def cmd_verify(args):
                       "use a bypass code" % (user, entry["fail_count"], window),
                       file=sys.stderr)
             return 1
+    except TamperError as exc:
+        # Ahead of the RuntimeError handler on purpose: this must not be routed
+        # into the fail-open path. ON_TAMPER=allow is the operator's opt-out, for
+        # hosts where a lockout is rated worse than a forged store.
+        print("esximfa: %s" % exc, file=sys.stderr)
+        alert("verify: %s user=%s -> %s" % (exc, user, conf["ON_TAMPER"]))
+        return 3 if conf["ON_TAMPER"] == "allow" else 4
     except RuntimeError as exc:
         print("esximfa: %s" % exc, file=sys.stderr)
         return 3
@@ -657,6 +888,13 @@ def cmd_probe(args):
         return 3
     try:
         store = read_store()
+    except TamperError as exc:
+        # An untrusted store cannot answer "is this account enrolled?" either: the
+        # entry being asked about may be the forgery. Report it rather than
+        # claiming enrolment status.
+        print("esximfa: %s" % exc, file=sys.stderr)
+        alert("probe: %s user=%s" % (exc, args[0]))
+        return 3 if load_conf()["ON_TAMPER"] == "allow" else 4
     except RuntimeError as exc:
         print("esximfa: %s" % exc, file=sys.stderr)
         return 3
@@ -671,19 +909,26 @@ def cmd_test(args):
         print()
         return 1
     rc = cmd_verify([user, code])
-    print({0: "ACCEPTED", 1: "REJECTED", 2: "NOT ENROLLED", 3: "INTERNAL ERROR"}[rc])
+    print({0: "ACCEPTED", 1: "REJECTED", 2: "NOT ENROLLED",
+           3: "INTERNAL ERROR", 4: "STORE UNTRUSTED"}.get(rc, "rc %d" % rc))
     return rc
 
 
 def cmd_status(args):
+    # verify=False so that status still works on a store it is about to report as
+    # untrusted — diagnosing that state is the whole point of the command.
     try:
-        store = read_store()
+        store = read_store(verify=False)
     except RuntimeError as exc:
         print("esximfa: %s" % exc, file=sys.stderr)
         return 3
     # install.sh and uninstall.sh both parse this exact first line to locate the
     # store directory. Keep its shape.
     print("store: %s" % store_path())
+    try:
+        print("conf:  %s" % conf_path())
+    except RuntimeError as exc:
+        print("conf:  %s" % exc)
 
     sealed = [u for u, e in store["users"].items() if "secret_enc" in e]
     try:
@@ -696,7 +941,34 @@ def cmd_status(args):
         if sealed:
             print("       *** %d sealed seed(s) cannot be decrypted: MFA is FAILING "
                   "OPEN ***" % len(sealed))
-            print("       restore the key, or unenrol and re-enrol those accounts")
+            print("       restore the key, or re-enrol those accounts with "
+                  "`enroll <user> --force`")
+
+    state = store_tag_state(store)
+    if state == "valid":
+        print("tag:   authenticated by the seed key")
+    elif state == "unverifiable":
+        print("tag:   cannot be checked without the key")
+    elif state == "absent":
+        print("tag:   *** MISSING — the store is NOT authenticated ***")
+        print("       logins are refused until this is resolved (ON_TAMPER=deny).")
+        print("       If this host predates store authentication: esximfa reseal")
+    else:
+        print("tag:   *** INVALID — the store was modified by something without "
+              "the key ***")
+        print("       logins are refused (ON_TAMPER=deny). Treat this as an "
+              "incident: the")
+        print("       store is reachable from the Host Client datastore browser "
+              "and /folder.")
+        print("       Do not reseal it until you know what changed.")
+
+    plaintext = [u for u, e in store["users"].items()
+                 if "secret_enc" not in e and "secret" in e]
+    if plaintext:
+        print("seed:  *** %d unsealed plaintext seed(s): %s ***"
+              % (len(plaintext), ", ".join(sorted(plaintext))))
+        print("       these are refused unless ALLOW_PLAINTEXT_SEEDS=1. Run "
+              "`esximfa migrate`.")
 
     if not store["users"]:
         print("no users enrolled")
@@ -710,9 +982,15 @@ def cmd_status(args):
         seed = "sealed" if "secret_enc" in e else "plaintext"
         print("%-16s %-12s %-10s %-10s %s"
               % (user, when, "%d/%d" % (left, total), seed, e.get("last_counter")))
-    if len(sealed) != len(store["users"]):
+    if len(sealed) != len(store["users"]) and state != "invalid":
         print()
         print("run `esximfa migrate` to seal the plaintext seed(s) above")
+    elif state == "invalid":
+        # Do NOT point at migrate here: it refuses an invalid tag on purpose, and
+        # telling an operator to run it while the store is under suspicion invites
+        # them to reach for --force.
+        print()
+        print("investigate the tag before touching the store")
     return 0
 
 
@@ -749,7 +1027,16 @@ def cmd_migrate(args):
 
     try:
         with Lock():
-            store = read_store()
+            # verify=False: sealing legacy plaintext entries is the upgrade path,
+            # and a store written before authentication existed has no tag yet.
+            # A tag that is present but WRONG is a different matter and is refused
+            # below — migrate must not launder a forged store into a trusted one.
+            store = read_store(verify=False)
+            if store_tag_state(store) == "invalid":
+                raise TamperError(
+                    "%s carries an invalid authentication tag; refusing to seal "
+                    "and re-sign a store that was modified without the key. "
+                    "Investigate first." % store_path())
             plain = sorted(u for u, e in store["users"].items()
                            if "secret_enc" not in e and "secret" in e)
             for user in plain:
@@ -764,14 +1051,18 @@ def cmd_migrate(args):
                                        "discard the plaintext seed" % user)
                 entry["secret_enc"] = envelope
                 del entry["secret"]
-            if plain:
-                write_store(store)
+            # Always rewrite: even with nothing to seal, this is what gives an
+            # upgraded host its first authentication tag.
+            write_store(store)
+    except TamperError as exc:
+        print("esximfa: %s" % exc, file=sys.stderr)
+        return 4
     except (OSError, RuntimeError) as exc:
         print("esximfa: %s" % exc, file=sys.stderr)
         return 3
 
     if not plain:
-        print("nothing to do: no plaintext seeds in %s" % store_path())
+        print("no plaintext seeds in %s; store authenticated" % store_path())
     else:
         print("sealed %d seed(s): %s" % (len(plain), ", ".join(plain)))
         print("key: %s — back it up off-host" % key_file)
@@ -783,14 +1074,87 @@ def cmd_unenroll(args):
         print("usage: esximfa unenroll <user>", file=sys.stderr)
         return 1
     user = args[0]
-    with Lock():
-        store = read_store()
-        if user not in store["users"]:
-            print("%s is not enrolled" % user, file=sys.stderr)
-            return 1
-        del store["users"][user]
-        write_store(store)
+    try:
+        with Lock():
+            store = read_store()
+            if user not in store["users"]:
+                print("%s is not enrolled" % user, file=sys.stderr)
+                return 1
+            del store["users"][user]
+            write_store(store)
+    except TamperError as exc:
+        print("esximfa: %s" % exc, file=sys.stderr)
+        return 4
+    except RuntimeError as exc:
+        # Writing needs the key, because the store has to come out authenticated.
+        # Without it, re-enrolment (`enroll <user> --force`) is the way forward —
+        # it mints a key if none exists and rewrites the entry sealed under it.
+        print("esximfa: %s" % exc, file=sys.stderr)
+        return 3
     print("removed enrolment for %s" % user)
+    return 0
+
+
+def cmd_reseal(args):
+    """reseal [--force] — (re)compute the store's authentication tag.
+
+    The upgrade path for a host whose store predates store authentication, and the
+    only way to make such a store usable again, since an untagged store is refused
+    exactly like a forged one. `install.sh` runs it, so a normal upgrade never has
+    to.
+
+    It deliberately refuses a store whose tag is present but WRONG. That is not an
+    upgrade, it is a store somebody edited without the key, and blessing it would
+    turn this command into the laundering step for the attack the tag exists to
+    stop. --force overrides, for the operator who has established what changed.
+    """
+    force = "--force" in args
+    try:
+        with Lock():
+            store = read_store(verify=False)
+            state = store_tag_state(store)
+            if state == "unverifiable":
+                print("esximfa: the seed key is unavailable, so the store cannot "
+                      "be authenticated", file=sys.stderr)
+                return 3
+            if state == "valid":
+                print("store is already authenticated: %s" % store_path())
+                return 0
+            if state == "invalid" and not force:
+                print("esximfa: %s carries an INVALID tag — it was modified by "
+                      "something that does not hold the seed key."
+                      % store_path(), file=sys.stderr)
+                print("       Resealing would bless that change. Investigate "
+                      "first; --force if you are sure.", file=sys.stderr)
+                return 4
+            if state == "invalid":
+                alert("reseal --force on a store with an invalid tag: blessing "
+                      "content that was modified without the key")
+            write_store(store)
+    except (OSError, RuntimeError) as exc:
+        print("esximfa: %s" % exc, file=sys.stderr)
+        return 3
+    print("authenticated %s (%d enrolment(s))"
+          % (store_path(), len(store["users"])))
+    if state == "absent":
+        print("note: the previous store carried no tag, so this cannot tell you "
+              "whether it")
+        print("      was ever modified. If that is in doubt, re-enrol instead.")
+    return 0
+
+
+def cmd_confpath(args):
+    """confpath — print the canonical config path.
+
+    install.sh asks rather than hardcoding, exactly as it does for the key: the
+    location follows find_key_dir(), so it lands on OSDATA or the /bootbank
+    fallback, and EYE_MFA_CONF_FILE overrides both.
+    """
+    try:
+        print(conf_path())
+    except RuntimeError as exc:
+        print("esximfa: %s" % exc, file=sys.stderr)
+        return 3
     return 0
 
 
@@ -802,7 +1166,9 @@ def main(argv):
         "test": cmd_test,
         "status": cmd_status,
         "keypath": cmd_keypath,
+        "confpath": cmd_confpath,
         "migrate": cmd_migrate,
+        "reseal": cmd_reseal,
         "unenroll": cmd_unenroll,
     }
     if len(argv) < 2 or argv[1] not in cmds:

@@ -42,10 +42,23 @@
  * lives in one place rather than being written twice. Its exit codes are the
  * contract:
  *      0 accepted   1 rejected   2 not enrolled   3 internal error
+ *      4 store not authenticated by the seed key
  *
  * Failure policy: wrong code fails CLOSED; our own malfunction fails OPEN. The
  * console and DCUI traverse this same stack, so a broken helper or unreadable
  * store must not lock every account out of the host with no way back in.
+ *
+ * rc 4 is the one exception to failing open. The enrolment store lives on a VMFS
+ * datastore, which hostd serves to the Host Client and to /folder?dsName=... as
+ * root, so it is writable by anyone who reaches that channel without a host shell
+ * — and the Web UI is password-only by design. The helper therefore authenticates
+ * the whole store with a subkey of the seed key, and rc 4 means the content was
+ * not produced by a holder of that key: a forged enrolment, a plaintext seed
+ * substituted for a sealed one, or an injected bypass hash. Failing open there
+ * would grant exactly what the forgery was for, so it is a denial. The operator's
+ * routes back in are unaffected: exempt accounts short-circuit above this,
+ * public-key `ssh host 'cmd'` never enters the auth stack, and the PAM line itself
+ * stays hot-editable.
  */
 
 #include <security/pam_modules.h>
@@ -70,6 +83,8 @@
 #define HELPER_REJECT    1
 #define HELPER_NOENROLL  2
 #define HELPER_ERROR     3
+#define HELPER_TAMPER    4
+#define HELPER_TAMPER    4
 
 struct opts {
     int require_enrollment; /* deny accounts with no seed (blocks backdoor accounts) */
@@ -261,6 +276,14 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
      * logins. Refusing unenrolled accounts is what makes an attacker-created
      * backdoor account unusable. */
     rc = run_helper("probe", user, "");
+    if (rc == HELPER_TAMPER) {
+        /* The store cannot answer "is this account enrolled?" either — the entry
+         * being asked about may be the forgery. Deny rather than believe it. */
+        syslog(LOG_AUTH | LOG_CRIT,
+               "pam_esximfa: DENY store not authenticated user=%s svc=%s rhost=%s",
+               user, svc ? svc : "?", rhost ? rhost : "local");
+        return PAM_AUTH_ERR;
+    }
     if (rc == HELPER_ERROR) {
         syslog(LOG_AUTH | LOG_ERR,
                "pam_esximfa: helper unusable, FAILING OPEN user=%s svc=%s", user,
@@ -325,6 +348,18 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
         if (rc == HELPER_OK) {
             verdict = PAM_SUCCESS;
             break;
+        }
+        if (rc == HELPER_TAMPER) {
+            syslog(LOG_AUTH | LOG_CRIT,
+                   "pam_esximfa: DENY store not authenticated mid-verify user=%s "
+                   "svc=%s", user, svc ? svc : "?");
+            return PAM_AUTH_ERR;
+        }
+        if (rc == HELPER_TAMPER) {
+            syslog(LOG_AUTH | LOG_CRIT,
+                   "pam_esximfa: DENY store not authenticated mid-verify user=%s "
+                   "svc=%s", user, svc ? svc : "?");
+            return PAM_AUTH_ERR;
         }
         if (rc == HELPER_ERROR) {
             syslog(LOG_AUTH | LOG_ERR,

@@ -6,6 +6,10 @@ keep working after sealing was introduced: a legacy plaintext store, and `migrat
 converting one. The store and key locations are redirected with EYE_MFA_STORE_DIR
 and EYE_MFA_KEY_FILE so nothing touches a real host.
 
+Store *authentication* — that content the key did not produce is refused — is
+covered separately in test_store_integrity.py. It shows up here only where it
+changes what sealing alone used to allow.
+
 Usage:  python3 test_seed_crypto.py
 """
 
@@ -214,13 +218,31 @@ try:
     shutil.move(key_file, key_file + ".away")
     check("bypass code still accepted with the key gone",
           MFA.cmd_verify(["alice", codes[0]]) == 0)
-    check("a spent bypass code is not reusable",
-          MFA.cmd_verify(["alice", codes[0]]) == 3)   # rc 3: no key, code spent
+    # It stays usable, because without the key the store cannot be rewritten
+    # authenticated, and writing it *unauthenticated* would be a downgrade an
+    # attacker could ask for. That costs nothing here: with the key gone no second
+    # factor is being enforced at all, so single-use is already moot. The helper
+    # says so on syslog rather than silently.
+    check("with no key, single-use cannot be recorded (and is moot)",
+          MFA.cmd_verify(["alice", codes[0]]) == 0)
     shutil.move(key_file + ".away", key_file)
 
+    # With the key back, spending is durable again. The store was hand-written
+    # above, so it needs a tag before it will be trusted.
+    with contextlib.redirect_stdout(io.StringIO()):
+        MFA.cmd_reseal(["--force"])
+    check("with the key restored, a bypass code is spent",
+          MFA.cmd_verify(["alice", codes[1]]) == 0)
+    check("a spent bypass code is not reusable",
+          MFA.cmd_verify(["alice", codes[1]]) == 1)
+
     # --- legacy plaintext store ----------------------------------------------
+    # A store from before any of this existed: a plaintext seed, and no
+    # authentication tag.
     legacy_seed = "JBSWY3DPEHPK3PXP"
-    store["users"]["bob"] = {
+    store = json.load(open(os.path.join(tmp, "store", "store.json")))
+    legacy_store = {k: v for k, v in store.items() if k != "mac"}
+    legacy_store["users"]["bob"] = {
         "secret": legacy_seed,
         "created": int(time.time()),
         "last_counter": None,
@@ -228,10 +250,13 @@ try:
         "bypass": [],
     }
     with open(os.path.join(tmp, "store", "store.json"), "w") as fh:
-        json.dump(store, fh)
+        json.dump(legacy_store, fh)
 
-    check("legacy plaintext entry still verifies (no lockout on upgrade)",
-          MFA.cmd_verify(["bob", MFA.totp_at(legacy_seed, int(time.time()) // 30)]) == 0)
+    # A plaintext seed needs no key to write, so honouring one lets anyone who can
+    # write the store choose a seed. Refused by default; `migrate` is the upgrade
+    # path, and ALLOW_PLAINTEXT_SEEDS=1 the temporary escape valve.
+    check("a legacy plaintext seed is refused by default",
+          MFA.cmd_verify(["bob", MFA.totp_at(legacy_seed, int(time.time()) // 30)]) == 4)
 
     with contextlib.redirect_stdout(io.StringIO()):
         rc = MFA.cmd_migrate([])
@@ -244,18 +269,29 @@ try:
           == legacy_seed)
     check("migrate left alice alone", "secret_enc" in store["users"]["alice"])
 
+    check("the same seed verifies once migrate has sealed it",
+          MFA.cmd_verify(["bob", MFA.totp_at(legacy_seed, int(time.time()) // 30)]) == 0)
+
     with contextlib.redirect_stdout(io.StringIO()) as out:
         rc = MFA.cmd_migrate([])
-    check("migrate is idempotent", rc == 0 and "nothing to do" in out.getvalue())
+    check("migrate is idempotent",
+          rc == 0 and "no plaintext seeds" in out.getvalue())
 
-    # Sealed under bob, moved onto a different account: the AAD binding must stop
-    # it, which is what prevents a store-writer from stealing another user's codes.
+    # Sealed under bob, moved onto a different account. Two independent things
+    # stop this now, and both are worth asserting: the envelope's AAD binds it to
+    # the account name, and the store tag notices that the file changed at all.
+    store = json.load(open(os.path.join(tmp, "store", "store.json")))
+    bob_env = store["users"]["bob"]["secret_enc"]
+    check("a sealed seed will not decrypt under another account name",
+          raises(lambda: MFA.decrypt_secret(MFA.load_key(), "carol", bob_env),
+                 "failed authentication"))
+
     store["users"]["carol"] = dict(store["users"]["bob"])
     with open(os.path.join(tmp, "store", "store.json"), "w") as fh:
         json.dump(store, fh)
-    check("seed copied onto another account is refused (rc 3, fails open)",
+    check("moving a seed between accounts is caught by the store tag",
           MFA.cmd_verify(["carol", MFA.totp_at(legacy_seed,
-                                               int(time.time()) // 30)]) == 3)
+                                               int(time.time()) // 30)]) == 4)
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
     os.environ.pop("EYE_MFA_KEY_FILE", None)

@@ -57,9 +57,15 @@ datastore — so the Host Client browser and `/folder?dsName=…` cannot reach i
 `/etc`: `auto-backup.sh` only persists `/etc` files carrying a `.#` visorfs marker,
 which a new directory never gets, so a key there is silently lost at the next reboot.
 
-**Back that key up off-host.** It is the one piece of state a datastore backup will
-not return, and losing it means re-enrolling everyone — verification fails *open*
-until you do. [runbook §2.5](../docs/mfa-runbook.md#25-the-seed-key--back-it-up-now),
+The same key also **authenticates the whole store**, so an entry written by anything
+that does not hold it — a forged enrolment, a plaintext seed swapped in for a sealed
+one, an injected bypass hash — is refused rather than believed. Sealing alone only
+closed the *read* path; hostd serves datastore files as root in both directions. The
+config lives beside the key for the same reason, since `EXEMPT_USERS` is policy.
+
+**Back that key up off-host, and the config with it.** It is the one piece of state a
+datastore backup will not return, and losing it means re-enrolling everyone —
+verification fails *open* until you do. [runbook §2.5](../docs/mfa-runbook.md#25-the-seed-key--back-it-up-now),
 and the [design rationale](../docs/esxi-mfa-design.md#seeds-are-sealed-because-a-datastore-is-not-a-private-place)
 for what sealing does and does not buy.
 
@@ -84,7 +90,7 @@ esxi/install.sh         wiring, with a safety gate; --boot re-applies at boot
 esxi/uninstall.sh       removes enforcement; --purge also deletes secrets + key
 build-vib.sh            compile + package (runs on a Linux build machine)
 mkvib.py                VIB/offline-bundle packager — stdlib-only, no vibauthor
-tests/                  QR decode, seed-sealing unit tests, login-path matrix
+tests/                  QR decode, seed sealing, store authentication, login matrix
 ```
 
 ## Install

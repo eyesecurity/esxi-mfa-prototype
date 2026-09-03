@@ -195,8 +195,14 @@ Hosts with a small boot device (USB/SD, under ~32 GB) have **no OSDATA volume**.
 `/bootbank` is the fallback: still persistent, still not a datastore, but ESXi
 alternates bootbanks on upgrade, so **an ESXi update can lose a file stored there**.
 
-**A datastore is not a private place.** `chmod 0600` on a datastore file stops other
-local users and nobody else:
+**A datastore is not a private place — and the exposure runs both ways.** `chmod
+0600` on a datastore file stops other local users and nobody else. The trap is that
+the list below reads naturally as a list of *readers*, so a design can end up
+protecting the read path and leaving the write path open: hostd serves datastore
+files as root in both directions, the Host Client browser uploads, and
+`/folder?dsName=…` accepts a PUT. If a file on a datastore is security state,
+encrypting it is half the job — it also needs to be authenticated, or anyone who can
+write it can choose its contents.
 
 | Path | Why 0600 does not help |
 | --- | --- |

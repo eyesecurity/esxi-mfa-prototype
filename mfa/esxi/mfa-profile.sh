@@ -61,12 +61,27 @@ _eye_mfa_check() {
 	# attacker-created backdoor account useless even over a planted key.
 	# `probe`, not `verify`: a junk verify would count against the TOTP throttle.
 	"$_eye_helper" probe "$_eye_user" >/dev/null 2>&1
-	if [ $? -eq 2 ]; then
+	_eye_rc_probe=$?
+	if [ $_eye_rc_probe -eq 2 ]; then
 		echo
 		echo "  This account is not enrolled for MFA and cannot open a shell."
 		echo "  Enrol it from an already-authorised session:  esximfa enroll $_eye_user"
 		echo
 		logger -t esximfa -p auth.crit "profile layer: DENY unenrolled user=$_eye_user" 2>/dev/null
+		return 1
+	fi
+
+	# rc=4: the enrolment store is not authenticated by the seed key, so nothing
+	# in it can be trusted — including whether this account is enrolled at all.
+	# This is the one condition that fails CLOSED rather than open, because the
+	# store is writable off-host (Host Client datastore browser, /folder) and
+	# failing open would hand over exactly what a forgery was for.
+	if [ $_eye_rc_probe -eq 4 ]; then
+		echo
+		echo "  The MFA enrolment store is not authenticated and cannot be trusted."
+		echo "  Refusing this login. Diagnose with:  esximfa status"
+		echo
+		logger -t esximfa -p auth.crit "profile layer: DENY store not authenticated user=$_eye_user" 2>/dev/null
 		return 1
 	fi
 
@@ -99,6 +114,13 @@ _eye_mfa_check() {
 			logger -t esximfa -p auth.crit "profile layer: helper error, failing open user=$_eye_user" 2>/dev/null
 			return 0
 			;;
+		4)
+			# Store not authenticated. Deny immediately rather than retrying: no
+			# number of correct codes can make an untrusted store trustworthy.
+			echo "The MFA enrolment store is not authenticated — refusing this login." >&2
+			logger -t esximfa -p auth.crit "profile layer: DENY store not authenticated user=$_eye_user" 2>/dev/null
+			return 1
+			;;
 		*)
 			echo "Invalid code." >&2
 			logger -t esximfa -p auth.warning "profile layer: bad code user=$_eye_user attempt=$_eye_n" 2>/dev/null
@@ -119,6 +141,6 @@ if ! _eye_mfa_check; then
 fi
 
 unset -f _eye_mfa_check 2>/dev/null
-unset _eye_helper _eye_user _eye_code _eye_n _eye_rc _eye_rc_read _eye_x 2>/dev/null
+unset _eye_helper _eye_user _eye_code _eye_n _eye_rc _eye_rc_read _eye_rc_probe _eye_x 2>/dev/null
 
 fi
