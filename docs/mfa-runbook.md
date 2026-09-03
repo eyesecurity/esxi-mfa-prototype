@@ -68,14 +68,13 @@ Prerequisites: **NTP enabled**, host acceptance level `CommunitySupported`,
 ```sh
 # --- on your build machine ---
 cd /path/to/repo/mfa
-MKVIB=/path/to/your/vib-builder.py ./build-vib.sh    # refuses to package if glibc
-                                                     # symbols are too new
+./build-vib.sh                       # refuses to package if glibc symbols are
+                                     # too new; packager is the bundled mkvib.py
 scp dist/*_eyemfa_*.vib root@<esxi>:/tmp/
 ```
 
-You have to supply the VIB packaging tool — see
-[INSTALL.md §1](../INSTALL.md#step-1--package-the-vib), which documents the payload
-layout and descriptor fields it has to produce.
+Detail, and how to verify the package before it goes near a host:
+[INSTALL.md §1](../INSTALL.md#step-1--build-the-vib).
 
 ```sh
 # --- on the ESXi host: install ---

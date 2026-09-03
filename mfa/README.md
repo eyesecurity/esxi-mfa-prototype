@@ -7,15 +7,10 @@ Authenticator. Prompts **inside the same SSH session** — no out-of-band step.
 > [the README](../README.md) before deploying this anywhere.
 
 Guided install: [`../INSTALL.md`](../INSTALL.md).
-> **Research proof-of-concept — unsupported, no warranty.** Read
-> [the README](../README.md) before deploying this anywhere.
-
-Guided install: [`../INSTALL.md`](../INSTALL.md).
 Design, threat-model coverage and measured results:
 [`../docs/esxi-mfa-design.md`](../docs/esxi-mfa-design.md).
 Install / remove / get-back-in runbook:
 [`../docs/mfa-runbook.md`](../docs/mfa-runbook.md).
-Everything ESXi does that will surprise you: [`../GOTCHAS.md`](../GOTCHAS.md).
 Everything ESXi does that will surprise you: [`../GOTCHAS.md`](../GOTCHAS.md).
 
 > ### Do not install this on an AD-joined host
@@ -87,17 +82,16 @@ esxi/esximfa            TOTP enrol/verify/status/migrate, seed sealing, QR encod
 esxi/qrcode_mini.py     pure-Python QR (ESXi has no qrcode module)
 esxi/install.sh         wiring, with a safety gate; --boot re-applies at boot
 esxi/uninstall.sh       removes enforcement; --purge also deletes secrets + key
-build-vib.sh            compile + package (runs on a Linux build machine;
-                        needs a VIB packaging tool you supply — see ../INSTALL.md)
+build-vib.sh            compile + package (runs on a Linux build machine)
+mkvib.py                VIB/offline-bundle packager — stdlib-only, no vibauthor
 tests/                  QR decode, seed-sealing unit tests, login-path matrix
 ```
 
 ## Install
 
 ```sh
-# on your build machine — MKVIB points at your own VIB packaging tool,
-# see ../INSTALL.md#step-1--package-the-vib
-MKVIB=/path/to/your/vib-builder.py ./build-vib.sh
+# on your build machine
+./build-vib.sh
 scp dist/*_eyemfa_*.vib root@<esxi>:/tmp/
 
 # on the ESXi host
@@ -146,7 +140,7 @@ version, different content":
 
 ```sh
 # build machine
-MKVIB=/path/to/your/vib-builder.py VERSION=0.2.0 ./build-vib.sh
+VERSION=0.2.0 ./build-vib.sh
 scp dist/*_eyemfa_0.2.0-0.0.1.vib root@<esxi>:/tmp/
 ```
 

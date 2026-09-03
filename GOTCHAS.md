@@ -102,8 +102,23 @@ A violation raises `esx.audit.uw.security.execInstalledOnly.violation`, which is
 alerting on.
 
 **A custom PAM module therefore needs a VIB — but not a signed one.** An unsigned
-`CommunitySupported` VIB is enough. Signing is only required under secure boot, which
-raises the acceptance floor to `certified`.
+`CommunitySupported` VIB is enough. Measured here: the module's `.so`, delivered by
+an unsigned VIB, is `dlopen`ed by sshd, while the byte-identical copy without a VIB
+is refused — so what `execInstalledOnly` actually checks is VIB provenance, not the
+signature. (Only tested for `dlopen`, not for a standalone executable.) Signing is
+required under secure boot, which raises the acceptance floor to `certified`, and it
+cannot be self-served: `PartnerSupported` and above are signed by Broadcom.
+
+**Packaging a VIB does not require VMware's tooling.** `vibauthor` is an x86-64 RPM
+from the ESXi 5.x era and is awkward to run on anything modern. The format is
+reproducible from first principles: an `ar` archive of `descriptor.xml`, a
+zero-length `sig.pkcs7` (legitimate at `CommunitySupported`) and a gzipped tar of
+the file tree, with three checksums in the descriptor — sha-256 of the compressed
+payload, plus sha-256 and sha-1 of the *uncompressed* tar, both marked
+`verify-process="gunzip"`. `mfa/mkvib.py` in this repo does it in stdlib Python. Two
+details that are easy to get wrong: tar paths carry no leading `/` or `./`, and the
+descriptor's `<file-list>` holds regular files only, not the directory entries that
+are nonetheless present in the tar.
 
 **A `CommunitySupported` VIB may not install into `/lib/security`.**
 `esxcli software vib install` rejects it with *"violates extensibility rule checks"*.

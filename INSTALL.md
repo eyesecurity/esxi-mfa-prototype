@@ -10,7 +10,7 @@ preparation is the part that keeps you out of trouble.
 **Contents**
 
 - [Step 0 — Before you touch anything](#step-0--before-you-touch-anything)
-- [Step 1 — Package the VIB](#step-1--package-the-vib)
+- [Step 1 — Build the VIB](#step-1--build-the-vib)
 - [Step 2 — Copy it to the host](#step-2--copy-it-to-the-host)
 - [Step 3 — Install the VIB](#step-3--install-the-vib)
 - [Step 4 — Run the installer](#step-4--run-the-installer)
@@ -75,7 +75,7 @@ On the **build machine** (a Linux box — ESXi has no compiler):
 
 - `gcc` and PAM headers: `apt-get install gcc libpam0g-dev`
 - `python3`
-- A VIB packaging tool — see the next step.
+- nothing else: the VIB packager (`mfa/mkvib.py`) is bundled and stdlib-only.
 
 ### Take a restore point
 
@@ -94,7 +94,7 @@ vim-cmd hostsvc/firmware/backup_config
 
 ---
 
-## Step 1 — Package the VIB
+## Step 1 — Build the VIB
 
 **The module must be delivered as a VIB.** This is not packaging fussiness:
 `execInstalledOnly=1` is on by default and blocks `dlopen` of any shared object not
@@ -102,91 +102,97 @@ installed by a VIB. We proved it by control — a *byte-identical copy* of
 `pam_warn.so` is refused while the original loads. An unsigned `CommunitySupported`
 VIB is enough; signing is only needed under secure boot.
 
-### You need to supply the packaging tool
-
-`mfa/build-vib.sh` compiles the module, checks it against the target's glibc, lays
-out the payload tree, and then calls an external VIB builder:
+The packaging tool is bundled: `mfa/mkvib.py`, pure-stdlib Python, no `vibauthor`
+and no VMware tooling required. So the whole build is one command:
 
 ```sh
-MKVIB=/path/to/your/vib-builder.py ./build-vib.sh
+cd mfa
+./build-vib.sh
 ```
 
-The builder we used is an in-house script and is **not part of this repository**, so
-this is the one step you have to solve yourself. Known routes:
-
-- **VMware's `vibauthor`** — the long-standing community tool for exactly this. It is
-  old (it wants a CentOS 6-era environment) but it produces `CommunitySupported`
-  VIBs.
-- **The ESXi Packaging Kit**, if you have access to it through a VMware/Broadcom
-  developer entitlement.
-- **Your own builder.** A VIB is an `ar` archive of a `descriptor.xml`, a
-  `sig.pkcs7` (empty for community acceptance) and a gzip-compressed tar of the file
-  tree, with the payload's size and checksums declared in the descriptor. *We have
-  not verified any third-party builder against this payload* — only our own.
-
-Whatever you use, it must produce a VIB that delivers **exactly this tree, with
-these modes**:
+That compiles `pam_esximfa.so`, checks its glibc symbol versions against the target,
+lays out the payload tree, and packages both a `.vib` and an offline bundle into
+`mfa/dist/`:
 
 ```
-/opt/eyemfa/lib/pam_esximfa.so    0555    (compiled by build-vib.sh)
-/opt/eyemfa/bin/esximfa           0555
-/opt/eyemfa/bin/qrcode_mini.py    0444
-/opt/eyemfa/bin/mfa-profile.sh    0555
-/opt/eyemfa/bin/install.sh        0555
-/opt/eyemfa/bin/uninstall.sh      0555
+dist/EyeSecurity_bootbank_eyemfa_0.1.0-0.0.1.vib     the VIB
+dist/eyemfa-offline-bundle-0.1.0-0.0.1.zip           the same thing as a bundle
 ```
 
-and these descriptor properties:
+Set `VENDOR=` to put your own name in the filename and descriptor, and `VERSION=` to
+bump the version:
 
-| Property | Value | Why |
-| --- | --- | --- |
-| name | `eyemfa` | `uninstall.sh` and the docs refer to it by this name |
-| version | `<x.y.z>-0.0.1` | must be **bumped for every payload change** — see below |
-| vendor | your organisation | any value; it becomes part of the VIB filename |
-| acceptance | `community` | it is unsigned |
+```sh
+VENDOR=Example VERSION=0.2.0 ./build-vib.sh
+```
 
-### Two traps here
+### What you get, and how to check it
 
-- **`/opt` is the only place a `CommunitySupported` VIB may install.**
-  `/lib/security` is the natural home for a PAM module and `esxcli software vib
-  install` rejects it outright — *"violates extensibility rule checks"*. Third-party
-  VIBs are confined to `/opt`. This has a consequence you inherit: **hostd cannot
-  `dlopen` a PAM module from `/opt`**, which is why the PAM line uses
-  `[success=ok module_unknown=ignore default=bad]` and why the Web UI is not
-  second-factored.
+The payload is exactly six files. `mkvib.py` normalises modes for reproducible
+builds — anything with an execute bit becomes `0755`, everything else `0644`:
+
+```
+opt/eyemfa/lib/pam_esximfa.so    0755    (compiled from mfa/esxi/pam_esximfa.c)
+opt/eyemfa/bin/esximfa           0755
+opt/eyemfa/bin/install.sh        0755
+opt/eyemfa/bin/mfa-profile.sh    0755
+opt/eyemfa/bin/uninstall.sh      0755
+opt/eyemfa/bin/qrcode_mini.py    0644
+```
+
+Verify the package before you take it near a host — this re-reads the archive,
+recomputes all three payload checksums and lists what is actually inside:
+
+```sh
+python3 mkvib.py dissect dist/EyeSecurity_bootbank_eyemfa_0.1.0-0.0.1.vib
+```
+
+`python3 mkvib.py selftest` round-trips a synthetic VIB and confirms the build is
+byte-reproducible. Both are worth running once, if only to confirm your Python is
+happy, since this is the step furthest from anything you can test on the host.
+
+### Two things about the package
+
+- **It is unsigned**, so the host needs acceptance level `CommunitySupported` (set in
+  [Step 0](#step-0--before-you-touch-anything)), or `--no-sig-check` on the install
+  command. Signing at `PartnerSupported` or above is done by Broadcom and cannot be
+  self-served, which is also why **this must not go on a secure-boot host**.
 - **Bump the version for every rebuild.** Reinstalling changed content under a
   version that is already installed fails with a bare
   `[ValueError] ... have unequal values of the 'payloads' attribute`, which reads
   like a corrupt package but only means "same version, different content".
 
-### Build
+### Why the module lands in `/opt`, and what it costs
 
-```sh
-cd mfa
-MKVIB=/path/to/your/vib-builder.py VERSION=0.1.0 ./build-vib.sh
-```
+Worth understanding before you install, because it explains the odd-looking PAM line
+and the Web UI gap:
 
-`build-vib.sh` refuses to package a module that needs glibc symbols newer than
-ESXi's 2.28 — a real failure we hit, where `atoi()` on a modern build host resolves
-to `__isoc23_strtol@GLIBC_2.38` and the module fails to load on the host with a
-misleading error.
+`/lib/security` is the natural home for a PAM module, and a `CommunitySupported` VIB
+**may not install there** — `esxcli software vib install` rejects it outright with
+*"violates extensibility rule checks"*. Third-party VIBs are confined to `/opt`. But
+**hostd cannot `dlopen` a PAM module from `/opt`** (measured: a `requisite` line
+denied every vSphere API login even on branches returning `PAM_SUCCESS` immediately,
+while `optional` let them through — the signature of a module PAM could not load).
+`sshd` loads the same file from `/opt` without complaint.
 
-Output lands in `mfa/dist/`.
+The only directory you are allowed to use is the one hostd will not load from, and
+signing is the only way out. Hence the control flag
+`[success=ok module_unknown=ignore default=bad]`: ignore the load failure hostd
+produces, keep a real rejection fatal everywhere the module does load. The
+consequence is that **the Web UI is not second-factored**.
 
-### Evaluating without a VIB (lab hosts only, untested)
+### Building somewhere else
 
-If you only want to try the idea and cannot package a VIB, `execInstalledOnly` can be
-turned off, after which the `.so` can be copied to `/opt/eyemfa/lib/` by hand:
+`build-vib.sh` needs `gcc` and PAM headers, and refuses to package a module needing
+glibc symbols newer than ESXi's 2.28 — a real failure we hit, where `atoi()` on a
+modern build host resolves to `__isoc23_strtol@GLIBC_2.38` and the module then fails
+to load on the host with a misleading error. If your build host is much newer than
+the target, that check is the thing that saves you; do not switch it off with
+`MAX_GLIBC=` unless you know why.
 
-```sh
-esxcli system settings kernel set -s execInstalledOnly -v FALSE    # then reboot
-```
-
-**We have not tested this route**, and it is a genuine security downgrade — that
-setting is what stops an attacker running a dropped binary, which is a step in the
-ransomware chain this project exists to interrupt. It also cannot be disabled under
-secure boot. Lab hosts only, and never leave a host in that state.
-
+`MKVIB=/path/to/other-builder.py ./build-vib.sh` swaps in a different packager (it is
+called as `<tool> build --spec <spec.json> --root <tree> --out <dir>`) if you would
+rather use `vibauthor` or the ESXi Packaging Kit.
 ---
 
 ## Step 2 — Copy it to the host
@@ -204,6 +210,17 @@ scp mfa/dist/*_eyemfa_*.vib root@<esxi-host>:/tmp/
 ```sh
 ssh root@<esxi-host>
 esxcli software vib install -v /tmp/<file>.vib
+```
+
+Note `-v` takes an **absolute** path. If you skipped setting the acceptance level in
+[Step 0](#step-0--before-you-touch-anything), this is where it fails — add
+`--no-sig-check` or go back and set it.
+
+The offline bundle works too, if you prefer to serve it or push it through a
+baseline:
+
+```sh
+esxcli software vib install -d /tmp/eyemfa-offline-bundle-0.1.0-0.0.1.zip
 ```
 
 Expect `Message: Operation finished successfully` and

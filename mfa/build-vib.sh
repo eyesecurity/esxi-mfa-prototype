@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # build-vib.sh — compile pam_esximfa.so and package everything as a VIB.
 #
-# Runs on a Linux build machine (needs gcc + libpam0g-dev, plus a VIB packaging
-# tool — see INSTALL.md). ESXi itself has no compiler.
+# Runs on a Linux build machine (needs gcc + libpam0g-dev; the VIB packaging tool
+# is bundled as mkvib.py, stdlib-only). ESXi itself has no compiler.
 #
 # The VIB is not optional packaging: execInstalledOnly=1 blocks dlopen of any
 # shared object not installed by a VIB, proven with a byte-identical copy of
@@ -17,26 +17,17 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SRC=$HERE/esxi
-# The VIB packaging tool. There is deliberately no default: the builder used during
-# development is not part of this repository, so you have to point this at your own.
-# INSTALL.md documents the payload tree and descriptor fields it must produce.
-MKVIB=${MKVIB:-}
+# The VIB packaging tool. mkvib.py ships beside this script: pure-stdlib Python,
+# no vibauthor and no VMware tooling needed. Override to use your own builder.
+MKVIB=${MKVIB:-$HERE/mkvib.py}
 OUT=${OUT:-$HERE/dist}
 VERSION=${VERSION:-0.1.0}
-VENDOR=${VENDOR:-EyeSecurity}
 VENDOR=${VENDOR:-EyeSecurity}
 MAX_GLIBC=${MAX_GLIBC:-2.28}
 
 command -v gcc >/dev/null || { echo "gcc missing: apt-get install gcc"; exit 1; }
 [[ -f /usr/include/security/pam_modules.h ]] || { echo "PAM headers missing: apt-get install libpam0g-dev"; exit 1; }
-if [[ -z $MKVIB || ! -f $MKVIB ]]; then
-  echo "MKVIB is not set to a VIB packaging tool."
-  echo "This repository does not ship one. Point MKVIB at yours:"
-  echo "    MKVIB=/path/to/your/vib-builder.py $0"
-  echo "The payload tree and descriptor fields it has to produce are documented in"
-  echo "INSTALL.md, section \"Package the VIB\"."
-  exit 1
-fi
+[[ -f $MKVIB ]] || { echo "VIB packager not found at $MKVIB"; exit 1; }
 
 WORK=$(mktemp -d /tmp/eyemfa-build.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT

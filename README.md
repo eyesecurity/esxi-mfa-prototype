@@ -25,10 +25,6 @@ Microsoft Authenticator. ESXi ships no MFA of its own for host logins.
 >   Web UI. See [Known gaps](#known-gaps).
 > - **It requires an unsigned VIB**, so it needs host acceptance level
 >   `CommunitySupported` and secure boot off. That is a security trade in itself.
-> - **You need to bring your own VIB packaging tool.** The one we built with is
->   internal and is not published here. [INSTALL.md](INSTALL.md#step-1--package-the-vib)
->   documents the exact payload layout and descriptor fields so you can package it
->   with tooling of your own.
 >
 > **Why we are publishing it anyway:** ESXi is where ransomware crews end up, host
 > logins are the step they rely on, and there is no second factor available for
@@ -152,7 +148,8 @@ mfa/esxi/esximfa           enrol / verify / status / migrate, seed sealing, QR
 mfa/esxi/qrcode_mini.py    pure-Python QR encoder (ESXi has no qrcode module)
 mfa/esxi/install.sh        wiring, with the safety gate; --boot re-applies at boot
 mfa/esxi/uninstall.sh      removes enforcement; --purge also deletes secrets + key
-mfa/build-vib.sh           compile + package (needs your own VIB packaging tool)
+mfa/build-vib.sh           compile the module and package the VIB
+mfa/mkvib.py               VIB + offline-bundle packager (see below)
 mfa/tests/                 QR decode, seed-sealing unit tests, login-path matrix
 docs/                      design rationale and operational runbook
 ```
@@ -160,6 +157,26 @@ docs/                      design rationale and operational runbook
 Nothing here needs anything outside ESXi's own stdlib: Python 3.11 and busybox are
 already on the host, and the helper is stdlib-only on purpose — there is no pip on
 ESXi, and the PAM module execs the helper with a scrubbed `PATH`.
+
+### `mkvib.py` may be the most reusable thing here
+
+Building a VIB normally means `vibauthor`, which is an x86-64 RPM from the ESXi 5.x
+era. `mfa/mkvib.py` builds VIBs and offline bundles in **pure stdlib Python**, on
+any platform, with no VMware tooling — and it is standalone, so lift it out if the
+MFA is not what you came for:
+
+```sh
+python3 mkvib.py build --spec spec.json --root payload/ --out dist/
+python3 mkvib.py dissect <file.vib|bundle.zip>    # verify a package, ours or not
+python3 mkvib.py selftest                         # round-trip + reproducibility
+```
+
+The format was reverse-engineered from a published `CommunitySupported` VIB rather
+than from documentation, and all three payload checksum schemes were confirmed by
+recomputing them against that artefact — the header comment records exactly which
+one. Builds are byte-reproducible (`SOURCE_DATE_EPOCH` honoured). It does not sign,
+because `PartnerSupported` and above are signed by Broadcom and cannot be
+self-served.
 
 ## Support and contributions
 
