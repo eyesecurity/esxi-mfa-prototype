@@ -468,7 +468,7 @@ Additionally verified by hand:
   `Reboot Required: false`. A *changed* `.so` is the case that still needs the
   reboot dance below.
 - **Store authentication holds against a writer without the key**
-  (`mfa/tests/test_store_integrity.py`, 39/39, runs anywhere): a forged plaintext
+  (`mfa/tests/test_store_integrity.py`, 54/54, runs anywhere): a forged plaintext
   enrolment, a sealed seed swapped for a plaintext one, an injected bypass hash, an
   un-spent bypass code and a rewound replay counter are all refused with rc 4,
   while a lost key still fails open and `reseal`/`migrate` still carry an upgraded

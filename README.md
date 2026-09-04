@@ -74,7 +74,8 @@ The same channels are *writable*, so the whole enrolment store is **authenticate
 with a subkey of that key: a forged enrolment, a seed swapped for a plaintext one or
 an injected bypass code is refused rather than believed. The config lives beside the
 key for the same reason — `EXEMPT_USERS` is policy, and policy on a datastore is
-policy an attacker can edit. This is the one place the design fails *closed*; the
+policy an attacker can edit. Both layers read that one list, so exempting an account
+is a single edit. This is the one place the design fails *closed*; the
 reasoning, and the DoS it trades for, are in the
 [design doc](docs/esxi-mfa-design.md#sealing-protected-the-read-path-and-left-the-write-path-open).
 
@@ -118,6 +119,18 @@ Also verified by hand: Web UI logins unchanged; a simulated backdoor account ref
 on SSH but admitted to the Web UI; bypass codes consumed correctly (10/10 → 9/10);
 and the regression test that a public-key session never carries `EYE_MFA_PASSED`.
 
+Since then, on the same host:
+
+| Claim | Result |
+| --- | --- |
+| A VIB built by the bundled `mkvib.py` installs on ESXi | `Operation finished successfully`, and it upgrades in place with no reboot when only the scripts change |
+| The store resists a writer who does not hold the key | forged enrolment, swapped-in plaintext seed, injected bypass code, un-spent bypass code and rewound replay counter all refused (`rc 4`) |
+| A lost key still fails **open**, not closed | `rc 3`, and bypass codes keep working — losing the key must not lock out a host |
+| One config edit exempts an account from both layers | exempt account reaches a shell with no prompt, `root` on the same host is still challenged, un-exempting it denies at layer 1 |
+
+Off-host suites, runnable anywhere: `test_seed_crypto.py` (47), `test_store_integrity.py`
+(54), `test_layer2_exempt.py` (24), `mkvib.py selftest`.
+
 ## Known gaps
 
 Stated plainly, because the failure modes matter more than the feature.
@@ -157,13 +170,15 @@ Stated plainly, because the failure modes matter more than the feature.
 ```
 mfa/esxi/pam_esximfa.c     layer 1 — the PAM module (C; VIB-delivered)
 mfa/esxi/mfa-profile.sh    layer 2 — the login-shell prompt
-mfa/esxi/esximfa           enrol / verify / status / migrate, seed sealing, QR
+mfa/esxi/esximfa           enrol / verify / status / config-check / reseal / migrate,
+                           seed sealing, store authentication, QR
 mfa/esxi/qrcode_mini.py    pure-Python QR encoder (ESXi has no qrcode module)
 mfa/esxi/install.sh        wiring, with the safety gate; --boot re-applies at boot
 mfa/esxi/uninstall.sh      removes enforcement; --purge also deletes secrets + key
 mfa/build-vib.sh           compile the module and package the VIB
 mfa/mkvib.py               VIB + offline-bundle packager (see below)
-mfa/tests/                 QR decode, seed-sealing unit tests, login-path matrix
+mfa/tests/                 seed sealing, store authentication, layer-2 exemption,
+                           QR decode, host login-path matrix
 docs/                      design rationale and operational runbook
 ```
 
@@ -187,8 +202,9 @@ python3 mkvib.py selftest                         # round-trip + reproducibility
 The format was reverse-engineered from a published `CommunitySupported` VIB rather
 than from documentation, and all three payload checksum schemes were confirmed by
 recomputing them against that artefact — the header comment records exactly which
-one. Builds are byte-reproducible (`SOURCE_DATE_EPOCH` honoured). It does not sign,
-because `PartnerSupported` and above are signed by Broadcom and cannot be
+one. Builds are byte-reproducible (`SOURCE_DATE_EPOCH` honoured), and its output has
+been **installed on a real ESXi 8.0U3 host**, not just self-verified. It does not
+sign, because `PartnerSupported` and above are signed by Broadcom and cannot be
 self-served.
 
 ## Support and contributions

@@ -90,7 +90,8 @@ esxi/install.sh         wiring, with a safety gate; --boot re-applies at boot
 esxi/uninstall.sh       removes enforcement; --purge also deletes secrets + key
 build-vib.sh            compile + package (runs on a Linux build machine)
 mkvib.py                VIB/offline-bundle packager — stdlib-only, no vibauthor
-tests/                  QR decode, seed sealing, store authentication, login matrix
+tests/                  seed sealing, store authentication, layer-2 exemption,
+                        QR decode, host login matrix
 ```
 
 ## Install
