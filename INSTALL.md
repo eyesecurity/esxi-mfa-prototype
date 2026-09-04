@@ -375,56 +375,47 @@ Keep it **local**, never AD. Do **not** enrol it — layer 1 checks the exemptio
 before the enrolment probe, so an exempt account is allowed while unenrolled. Store
 the password off-host.
 
-### Exempt it in **both** layers
+### Exempt it
 
-One edit covers both layers: they read the same list from the same applied config.
-(It used to take two — layer 2 kept its own hardcoded list, so you also had to
-hand-edit a `case` guard into `/etc/profile.local`.)
-
-**Layer 1** — set it in the config *on the datastore*, so the boot hook regenerates
-the PAM line correctly:
+Add it to `EXEMPT_USERS` in the canonical config — which lives beside the seed key,
+**not** on the datastore — and apply. Both layers read that same list, so this is
+the only edit:
 
 ```sh
-# $(esximfa confpath) — normally /vmfs/volumes/OSDATA-<uuid>/eye-mfa/esximfa.conf
-# NOT on the datastore: that file is writable through hostd without a host shell.
+vi $(esximfa confpath)     # normally /vmfs/volumes/OSDATA-<uuid>/eye-mfa/esximfa.conf
+```
+
+```
 EXEMPT_USERS=vpxuser,dcui,breakglass
 ```
 
-Account names only — the installer rejects anything else, because PAM splits this
-value into module arguments.
-
 ```sh
-/opt/eyemfa/bin/install.sh --boot
-grep pam_esximfa /etc/pam.d/system-auth-tally      # confirm exempt= lists breakglass
+esximfa config-check                   # says what will be in force
+/opt/eyemfa/bin/install.sh --boot      # apply to /etc and the PAM line
 ```
 
-**Layer 2** — guard the source line in `/etc/profile.local`. The installer only adds
-its stanza when the marker is absent, so a customised stanza survives the boot
-re-apply:
+Account names only (`[A-Za-z0-9_.,-]`) — anything else is rejected and the list
+falls back to `vpxuser,dcui`, because PAM splits this value into module arguments.
+Keep `vpxuser` and `dcui` in it: gating them breaks vCenter management and the DCUI.
 
-```sh
-# --- eye-mfa begin (managed, do not edit) ---
-case "${USER:-}" in
-  breakglass) ;;                                   # break-glass: no second factor
-  *) [ -r /opt/eyemfa/bin/mfa-profile.sh ] && . /opt/eyemfa/bin/mfa-profile.sh ;;
-esac
-# --- eye-mfa end ---
-```
-
-```sh
-/sbin/auto-backup.sh
-```
+No `auto-backup.sh` needed for a config change. The canonical file is on persistent
+storage and the boot hook regenerates `/etc` from it at every boot.
 
 ### Prove it, before you need it
 
 ```sh
-esximfa config-check            # expect no errors: it checks BOTH halves
+esximfa config-check            # expect: "in force: both layers use exempt=..."
 ssh breakglass@<esxi-host>      # expect NO code prompt, straight to a shell
 ```
 
-`config-check` is the only thing that looks at the config and `/etc/profile.local`
-together, so it is what catches the half-done exemption — the failure mode where the
-account works for `ssh host 'cmd'` but is refused an interactive shell.
+`config-check` compares what you configured against what layer 1 is *actually*
+enforcing, so it catches the likeliest mistake — an edit that was never applied,
+which leaves **both** layers on the old list.
+
+Measured on ESXi 8.0U3 build-24677879: with the stock `/etc/profile.local` stanza
+and no hand-editing, an account listed in `EXEMPT_USERS` reaches a shell with no
+prompt, `root` on the same host is still challenged, and removing the account from
+the list and re-applying denies it at layer 1 as unenrolled.
 
 ### What it costs
 
@@ -470,9 +461,9 @@ esximfa config-check                  # do not skip this
 `EXEMPT_USERS` is read by the installer rather than the helper, so `EXEMPT_USER=`
 — one letter short — parses as nothing, the installer falls back to its default, and
 a break-glass account loses its exemption without a word. `config-check` also
-verifies the `/etc/profile.local` half of an exemption, catches names that are not
-local accounts, reports duplicate keys and says which copy wins, and lists values
-that will be clamped.
+compares your config against what layer 1 is actually enforcing (so it catches an
+edit that was never applied), catches names that are not local accounts, reports
+duplicate keys and says which copy wins, and lists values that will be clamped.
 
 | Setting | Default | Notes |
 | --- | --- | --- |
@@ -482,7 +473,7 @@ that will be clamped.
 | `BYPASS_CODE_COUNT` | `10` | |
 | `THROTTLE_MAX_FAILS` | `10` | Wrong-code attempts before TOTP is throttled. Bypass codes stay usable while throttled, on purpose. |
 | `THROTTLE_WINDOW` | `900` | Seconds. |
-| `EXEMPT_USERS` | `vpxuser,dcui` | Layer 1 only — see [Step 7](#step-7--create-a-break-glass-account). Account names only; anything else is rejected. |
+| `EXEMPT_USERS` | `vpxuser,dcui` | Accounts exempt from **both** layers — see [Step 7](#step-7--create-a-break-glass-account). Account names only; anything else is rejected and the list falls back to the default. An exemption is a complete, permanent bypass for that account, on every path either layer covers. |
 | `ON_TAMPER` | `deny` | What to do when the store is not authenticated by the seed key. `deny` refuses logins; `allow` downgrades to a fail-open, for hosts where lockout is the greater risk. |
 | `ALLOW_PLAINTEXT_SEEDS` | `0` | Honour pre-sealing plaintext seeds. Off, because a plaintext entry needs no key to write. `esximfa migrate` is the upgrade path. |
 

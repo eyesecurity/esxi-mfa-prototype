@@ -169,16 +169,16 @@ Removing the account from `EXEMPT_USERS` and re-applying denies it at layer 1
 outright (`Permission denied`), because it is unenrolled — so the config is
 genuinely what drives the decision.
 
-### Check both halves landed
+### Check it landed
 
 ```sh
 esximfa config-check
 ```
 
-Expect no errors. It reads the exempt list from the config *and* looks for the
-matching guard in `/etc/profile.local`, so it is the one command that sees both
-halves of an exemption — which is what makes this the step worth running rather
-than eyeballing.
+Expect `in force: both layers use exempt=…`. That line is the point of running it:
+`config-check` compares what the config says against what layer 1 is actually
+enforcing, so it catches the likeliest mistake — an edit that was never applied,
+which leaves *both* layers on the old list rather than half-applying anything.
 
 ```sh
 /opt/eyemfa/bin/install.sh --boot     # apply, and print the effective exempt list
@@ -272,9 +272,9 @@ lockout simply stops working. It also flags:
   drops *every* exemption you meant to set;
 - a name that is not a local account, which is how a misspelled break-glass account
   looks;
-- an exempt account with no matching guard in `/etc/profile.local`, i.e. the half of
-  the [break-glass procedure](#15-break-glass-account--set-this-up-at-install-time)
-  that is easiest to skip;
+- a config that has been edited but not applied, naming both the list layer 1 is
+  enforcing and the one this file would give — the likeliest mistake, and the one
+  that leaves *both* layers on the old exempt list;
 - duplicate keys, saying which copy actually wins — the installer takes the *first*
   `EXEMPT_USERS` and the helper takes the *last* of everything else;
 - values that will be clamped, and `vpxuser` or `dcui` missing from the exempt list.
@@ -507,7 +507,7 @@ and *tested* before you enforce anything.
 | `esximfa status` shows `tag: *** MISSING ***`, logins refused | The store carries no authentication tag. Expected exactly once, on a host upgraded from a version that predates store authentication — run `esximfa reseal` (the installer does this for you). Otherwise the tag was stripped, which is the same problem as the row above. |
 | `esximfa status` shows `seed: *** N unsealed plaintext seed(s) ***` | Enrolments that predate sealing. They are refused, because a plaintext seed needs no key to write. `esximfa migrate` seals them. |
 | An exemption you added had no effect | Almost always a key that was silently ignored — `EXEMPT_USER` for `EXEMPT_USERS`, or a value the installer rejected as not-an-account-list. `esximfa config-check` names it; nothing else does. |
-| A break-glass account is refused an interactive shell but works for `ssh host 'cmd'` | It is exempt in layer 1 and not guarded in layer 2. Both halves are needed — see [§1.5](#15-break-glass-account--set-this-up-at-install-time), and `config-check` reports it. |
+| A break-glass account is refused despite being in `EXEMPT_USERS` | The edit was probably never applied, so both layers are still on the old list. `esximfa config-check` says `not applied yet` and names both lists; `install.sh --boot` fixes it. If it *was* applied, check the name against `/etc/passwd` — a misspelling exempts nobody, and `config-check` flags that too. |
 | Everyone denied right after editing the config | A malformed value no longer does this (bad values are reported and the default kept), but an `EXEMPT_USERS` the installer rejected will have fallen back to `vpxuser,dcui`, dropping a break-glass exemption. Check `grep pam_esximfa /etc/pam.d/system-auth-tally`. |
 | `esximfa status` shows `key: ... is missing` | The seed key is gone. Sealed seeds cannot be decrypted and MFA is **failing open**. If it went missing across a reboot, check it is on OSDATA and not `/etc` — `/etc` does not persist new files. See [§2.5](#25-the-seed-key--back-it-up-now). |
 | `Verification code:` then `WARNING: MFA verification error — second factor NOT enforced` | Layer 2 saw rc 3 from the helper: an internal error, so it failed open. Almost always the seed key — run `esximfa status`. Other causes: the store unreadable, or no datastore matched by `find_store_dir()`. |
