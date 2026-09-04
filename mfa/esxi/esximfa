@@ -114,10 +114,17 @@ CONF_CHOICES = {
 # correctly-spelled EXEMPT_USERS as an unknown setting.
 INSTALLER_KEYS = ("EXEMPT_USERS",)
 
-# Layer 2 keeps its own hardcoded exempt list rather than reading the config; see
-# the runbook's break-glass section for why that stays independent. config-check
-# knows the list so it can tell an operator when the two have diverged.
-LAYER2_EXEMPT = ("vpxuser", "dcui")
+# The fallback exempt list, used by install.sh's patch_pam and by layer 2 when
+# EXEMPT_USERS is absent or fails validation. Both layers now derive their list from
+# the same config with the same validation, so this is one constant with three
+# copies (here, install.sh's EXEMPT_DEFAULT, mfa-profile.sh's case fallback) that
+# have to stay in step — they are three separate runtimes, so there is nowhere
+# shared to put it.
+EXEMPT_FALLBACK = ("vpxuser", "dcui")
+
+# Where layer 1's effective list can be read back, to tell configured intent from
+# what is actually being enforced.
+PAM_FILE = "/etc/pam.d/system-auth-tally"
 
 _NAME_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ"
                   "abcdefghijklmnopqrstuvwxyz0123456789_.,-")
@@ -1158,6 +1165,37 @@ def cmd_reseal(args):
     return 0
 
 
+def effective_exempt(raw):
+    """The exempt list install.sh would write, given a raw EXEMPT_USERS value.
+
+    Mirrors patch_pam: empty or containing anything outside an account list means
+    the whole value is discarded and the fallback applies.
+    """
+    if not raw or any(c not in _NAME_CHARS for c in raw):
+        return ",".join(EXEMPT_FALLBACK)
+    return raw
+
+
+def pam_exempt():
+    """layer 1's list as actually written into the PAM stack.
+
+    None when there is no pam_esximfa line at all — MFA is not wired up, either
+    because it is not installed or because someone disarmed it.
+    """
+    try:
+        with open(PAM_FILE) as fh:
+            for line in fh:
+                if not line.startswith("auth") or "pam_esximfa" not in line:
+                    continue
+                for token in line.split():
+                    if token.startswith("exempt="):
+                        return token[len("exempt="):]
+                return ""
+    except OSError:
+        return None
+    return None
+
+
 def _config_check_finish(problems, values, path, quiet):
     """Render a config-check report. Exit 1 if anything needs an operator."""
     errors = sum(1 for sev, _ in problems if sev == "ERROR")
@@ -1196,6 +1234,7 @@ def cmd_config_check(args):
     """
     quiet = "--quiet" in args
     positional = [a for a in args if not a.startswith("--")]
+    live = not positional
     if positional:
         path = positional[0]
     else:
@@ -1219,7 +1258,7 @@ def cmd_config_check(args):
             print("  note  the file does not exist, so every setting takes its "
                   "default and")
             print("        the layer 1 exempt list will be '%s'."
-                  % ",".join(LAYER2_EXEMPT))
+                  % ",".join(EXEMPT_FALLBACK))
             print("        install.sh creates it on its next run.")
         return 0
     except OSError as exc:
@@ -1287,12 +1326,12 @@ def cmd_config_check(args):
 
     exempt = values.get("EXEMPT_USERS")
     if exempt is None:
-        report("note", "EXEMPT_USERS is not set, so the layer 1 exempt list will "
-                       "be '%s'. A break-glass account has to be listed here to "
-                       "be exempt." % ",".join(LAYER2_EXEMPT))
+        report("note", "EXEMPT_USERS is not set, so the exempt list will be "
+                       "'%s'. A break-glass account has to be listed here to be "
+                       "exempt." % ",".join(EXEMPT_FALLBACK))
     elif not exempt:
-        report("WARN", "EXEMPT_USERS is empty, so install.sh falls back to '%s'."
-               % ",".join(LAYER2_EXEMPT))
+        report("WARN", "EXEMPT_USERS is empty, so both layers fall back to '%s'."
+               % ",".join(EXEMPT_FALLBACK))
     else:
         bad = sorted({c for c in exempt if c not in _NAME_CHARS})
         if bad:
@@ -1301,12 +1340,12 @@ def cmd_config_check(args):
                             "falls back to '%s' — dropping every exemption you "
                             "meant to set. PAM splits this into module arguments, "
                             "which is why it is not free-form."
-                   % (", ".join(repr(c) for c in bad), ",".join(LAYER2_EXEMPT)))
+                   % (", ".join(repr(c) for c in bad), ",".join(EXEMPT_FALLBACK)))
             # The value is discarded wholesale, so nothing below it applies.
             return _config_check_finish(problems, values, path, quiet)
 
         names = [n for n in exempt.split(",") if n]
-        for required in LAYER2_EXEMPT:
+        for required in EXEMPT_FALLBACK:
             if required not in names:
                 why = {"vpxuser": "vCenter's account authenticates continuously, "
                                   "so gating it breaks vCenter management",
@@ -1319,7 +1358,7 @@ def cmd_config_check(args):
         # takes the host over, and dcui is a service account, so their absence
         # from /etc/passwd says nothing. A misspelled break-glass name, on the
         # other hand, is silent everywhere else and is the whole point of this.
-        extra = [n for n in names if n not in LAYER2_EXEMPT]
+        extra = [n for n in names if n not in EXEMPT_FALLBACK]
         try:
             with open("/etc/passwd") as fh:
                 local = {l.split(":", 1)[0] for l in fh if ":" in l}
@@ -1333,28 +1372,25 @@ def cmd_config_check(args):
                                    "anywhere else — it simply exempts nobody."
                            % name)
 
-        # An account exempt in layer 1 but not guarded in layer 2 is refused an
-        # interactive shell: layer 2 probes enrolment itself, and an exempt account
-        # is deliberately never enrolled. This is the step the runbook warns about,
-        # and the one most likely to be skipped.
-        if extra:
-            try:
-                profile = open("/etc/profile.local").read()
-            except OSError:
-                profile = None
-            if profile is None:
-                report("note", "layer 2 keeps its own exempt list, so %s must also "
-                               "be guarded in /etc/profile.local or it is refused "
-                               "an interactive shell. See the runbook's "
-                               "break-glass section." % ", ".join(extra))
-            else:
-                ungated = [n for n in extra if n not in profile]
-                if ungated:
-                    report("ERROR", "%s is exempt in layer 1 but not guarded in "
-                                    "/etc/profile.local, so layer 2 treats it as "
-                                    "unenrolled and refuses it an interactive "
-                                    "shell. Exempting an account takes both steps."
-                           % ", ".join(ungated))
+    # Configured intent versus what layer 1 is enforcing. Both layers read the
+    # runtime copy of this file, which write_conf() refreshes immediately before
+    # patch_pam() rebuilds the PAM line — so a difference here means the config has
+    # been edited and not applied, and BOTH layers are still on the old list.
+    # Only meaningful for the live config, not an arbitrary file being checked.
+    if live:
+        want = effective_exempt(values.get("EXEMPT_USERS"))
+        have = pam_exempt()
+        if have is None:
+            report("note", "there is no pam_esximfa line in %s, so nothing is "
+                           "being enforced — MFA is either not installed or "
+                           "disarmed." % PAM_FILE)
+        elif have != want:
+            report("WARN", "not applied yet: layer 1 is enforcing exempt=%s while "
+                           "this file would give %s. Both layers read the applied "
+                           "copy, so neither has your change. Run "
+                           "install.sh --boot." % (have or "(none)", want))
+        else:
+            report("note", "in force: both layers use exempt=%s" % want)
 
     return _config_check_finish(problems, values, path, quiet)
 

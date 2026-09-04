@@ -152,8 +152,14 @@ secure boot that hook does not run — see Prerequisites.
 ### Seeds are sealed, because a datastore is not a private place
 
 The store files are mode `0600` on the datastore, and **that protects almost
-nothing** — it stops other local users and no one else. A datastore is readable
-through several paths that never involve a host shell:
+nothing**. It does not even stop other local users, which was the original claim
+here: measured on 8.0U3, an ESXi account that can obtain a shell holds the Admin
+role and its shell runs **euid 0** regardless of its `/etc/passwd` uid — a fresh
+account came out `uid 1000, euid 0` and could read `/etc/shadow` — while an account
+with no role assigned cannot log in at all. So there is no such thing as an
+unprivileged local shell user to protect against, and file modes buy nothing on this
+host. What they do not stop is the more important part: a datastore is readable
+through several paths that never involve a host shell at all:
 
 | Path | Why `0600` does not help |
 | --- | --- |
@@ -293,11 +299,19 @@ boot hook copies the file into `/etc` unconditionally, so a reboot (available fr
 the Host Client with the same stolen password) applied it.
 
 Layer 2 happened to catch the interactive case, because layer 1's exempt branch
-returns `PAM_SUCCESS` *without* publishing `EYE_MFA_PASSED` and layer 2 keeps its
-own hardcoded list and its own enrolment probe. But layer 2 only guards login
-shells: `ssh host 'cmd'`, `scp` and `sftp` under password auth traverse layer 1 and
-never reach it, so an exempted account still got arbitrary command execution and
-file transfer with no second factor.
+returns `PAM_SUCCESS` *without* publishing `EYE_MFA_PASSED`, and layer 2 at the time
+kept its own hardcoded list plus its own enrolment probe. That was luck, not design,
+and it was only ever partial: layer 2 guards login shells, so `ssh host 'cmd'`, `scp`
+and `sftp` under password auth traverse layer 1 and never reach it — an exempted
+account still got arbitrary command execution and file transfer with no second
+factor.
+
+Which is why the fix had to be the config's location rather than layer 2's
+independence. With the config off the datastore, an attacker cannot set
+`EXEMPT_USERS` without already being root on the host, and layer 2 now reads the
+same list as layer 1 — see [Exemptions](#exemptions). Relying on the two layers
+disagreeing would have been relying on a barrier that never covered the paths that
+mattered.
 
 Two consequences, both now implemented:
 
@@ -358,9 +372,10 @@ Configurable, defaulting to:
 - a **break-glass account**, exempt by name, with a long random password held in a
   password manager. Set-up procedure and its costs:
   [runbook §1.5](mfa-runbook.md#15-break-glass-account--set-this-up-at-install-time).
-  Note that `exempt=` covers **layer 1 only** — layer 2 hardcodes its own list, so
-  the `profile.local` stanza has to be guarded too. The clean fix is for
-  `mfa-profile.sh` to read `EXEMPT_USERS` from the config; not yet done.
+  Both layers read `EXEMPT_USERS` from the same applied config — the copy under
+  `/etc`, which `write_conf()` refreshes immediately before `patch_pam()` rebuilds
+  the PAM line — with the same validation and the same fallback, so they cannot
+  disagree about who is exempt.
 
 Exemption is by *account name*, not source IP. IP-based exemption was considered and
 rejected: it hands any attacker who reaches the host from an exempt address a
@@ -442,6 +457,16 @@ Additionally verified by hand:
   `pam_esximfa: DENY unenrolled user=backdoor2 svc=sshd`) **but succeeds on the Web
   UI** (`<fullName>sim`). This is the direct cost of not denying the Web UI.
 - **Bypass codes work at a real prompt** and are consumed (10/10 → 9/10).
+- **A single-edit exemption works end to end.** With the stock `/etc/profile.local`
+  stanza and no hand-editing, an account listed in `EXEMPT_USERS` logs in over SSH
+  with no code prompt while `root` is still challenged on the same host; removing it
+  from the list and re-applying denies it at layer 1 as unenrolled. Layer 2 logs
+  `profile layer: exempt user=…`, which is what alerting on break-glass use relies
+  on.
+- **The VIB upgraded in place without a reboot** when only the helper scripts
+  changed and the PAM line was deleted first: `0.1.0` removed, `0.1.1` installed,
+  `Reboot Required: false`. A *changed* `.so` is the case that still needs the
+  reboot dance below.
 - **Store authentication holds against a writer without the key**
   (`mfa/tests/test_store_integrity.py`, 39/39, runs anywhere): a forged plaintext
   enrolment, a sealed seed swapped for a plaintext one, an injected bypass hash, an

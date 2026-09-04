@@ -377,9 +377,9 @@ the password off-host.
 
 ### Exempt it in **both** layers
 
-This is the part that bites: `exempt=` covers layer 1 only. Layer 2 has its own
-hardcoded list, so an account exempted only in the PAM line gets refused an
-interactive shell.
+One edit covers both layers: they read the same list from the same applied config.
+(It used to take two — layer 2 kept its own hardcoded list, so you also had to
+hand-edit a `case` guard into `/etc/profile.local`.)
 
 **Layer 1** — set it in the config *on the datastore*, so the boot hook regenerates
 the PAM line correctly:

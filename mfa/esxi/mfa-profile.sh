@@ -27,8 +27,21 @@ else
 
 _eye_mfa_check() {
 	_eye_helper=/opt/eyemfa/bin/esximfa
-	_eye_user="${USER:-$(/bin/id -un 2>/dev/null)}"
-	[ -n "$_eye_user" ] || _eye_user=root
+	_eye_conf=/etc/eye-mfa/esximfa.conf
+	# $USER is set in an ESXi login shell — measured on 8.0U3 build-24677879 for a
+	# non-root account too (both set to the account name, $0=-sh). LOGNAME is
+	# the fallback because ESXi has NO id(1): not at /bin/id and not a busybox
+	# applet, so the `/bin/id -un` this used to call was dead code, and every
+	# session without $USER silently resolved to root.
+	_eye_user="${USER:-${LOGNAME:-}}"
+	if [ -z "$_eye_user" ]; then
+		# Cannot tell who this is. Assume root as before rather than deny — the
+		# console reaches this same path and a lockout is the worse failure — but
+		# do not do it quietly.
+		_eye_user=root
+		echo "WARNING: MFA cannot identify this session; assuming root" >&2
+		logger -t esximfa -p auth.crit "profile layer: no USER/LOGNAME, assuming root" 2>/dev/null
+	fi
 
 	# Non-interactive shell, or no terminal to prompt on: nothing we can do here.
 	# Do NOT fail closed — a shell with no tty is the accepted gap, and denying it
@@ -48,11 +61,36 @@ _eye_mfa_check() {
 		return 0
 	fi
 
-	# Exempt the service accounts. vpxuser and dcui never get an interactive login
-	# shell in normal operation, but if they somehow do, gating them breaks vCenter
-	# management and the console respectively.
-	for _eye_x in vpxuser dcui; do
+	# The exempt list, from the SAME runtime config install.sh built the PAM line
+	# from, with the same validation and the same fallback — so both layers reach
+	# the same answer instead of each keeping its own idea of who is exempt.
+	#
+	# This file is root-owned 0600 and layer 2 runs in the logging-in user's shell,
+	# which looks like it should not be able to read it. It can: measured on 8.0U3,
+	# an ESXi account that can obtain a shell holds the Admin role and its shell
+	# runs euid 0 whatever its /etc/passwd uid says (uid 1000, euid 0, /etc/shadow
+	# readable), while an account with no role is refused login outright. There are
+	# no unprivileged shell users to worry about.
+	#
+	# Reading /etc rather than the canonical copy is deliberate: write_conf()
+	# refreshes /etc immediately before patch_pam() reads it, so this sees exactly
+	# the snapshot layer 1 was built from. An edit that has not been applied yet
+	# changes neither.
+	#
+	# NOT overridable by an environment variable, and neither is $_eye_helper: this
+	# runs inside the user's own shell, so an override would let them nominate
+	# their own exempt list.
+	_eye_exempt=$(sed -n 's/^EXEMPT_USERS=//p' "$_eye_conf" 2>/dev/null \
+	              | sed 's/"//g' | sed -n '1p')
+	# Same charset gate as install.sh's patch_pam, and the same default when it
+	# fails. vpxuser and dcui are in the default because gating them breaks vCenter
+	# management and the DCUI respectively.
+	case "$_eye_exempt" in
+	"" | *[!A-Za-z0-9_.,-]*) _eye_exempt="vpxuser,dcui" ;;
+	esac
+	for _eye_x in $(echo "$_eye_exempt" | sed 's/,/ /g'); do
 		if [ "$_eye_user" = "$_eye_x" ]; then
+			logger -t esximfa -p auth.info "profile layer: exempt user=$_eye_user" 2>/dev/null
 			return 0
 		fi
 	done
@@ -141,6 +179,7 @@ if ! _eye_mfa_check; then
 fi
 
 unset -f _eye_mfa_check 2>/dev/null
-unset _eye_helper _eye_user _eye_code _eye_n _eye_rc _eye_rc_read _eye_rc_probe _eye_x 2>/dev/null
+unset _eye_helper _eye_conf _eye_exempt _eye_user _eye_code _eye_n _eye_rc \
+      _eye_rc_read _eye_rc_probe _eye_x 2>/dev/null
 
 fi

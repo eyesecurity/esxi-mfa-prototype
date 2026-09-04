@@ -134,45 +134,40 @@ probe, so an exempt account is allowed while unenrolled. Store the password
 off-host (password manager or sealed envelope). Keep it a **local** account, never
 AD.
 
-### Exempt it — both layers, or it will not work
+### Exempt it — one edit, both layers
 
-This is the part that bites. `exempt=` only covers layer 1. Layer 2 has its own
-**hardcoded** list (`vpxuser dcui`) in `mfa-profile.sh`, so an account exempted
-only in the PAM line gets refused an interactive shell — it would be treated as
-unenrolled and denied. Do both.
-
-**Layer 1** — set it in the canonical config, so the boot hook regenerates the PAM
-line correctly rather than reverting to the default:
+Add it to `EXEMPT_USERS` in the canonical config and apply. Both layers read that
+same list, so there is nothing else to do:
 
 ```sh
 # $(esximfa confpath) — normally /vmfs/volumes/OSDATA-<uuid>/eye-mfa/esximfa.conf
 EXEMPT_USERS=vpxuser,dcui,breakglass
 ```
 
-Account names only (`[A-Za-z0-9_.,-]`): the installer rejects anything else and
-falls back to the default, because PAM splits this value into module arguments and
-an unvalidated one could append options of its own.
-
 ```sh
-/opt/eyemfa/bin/install.sh --boot      # re-writes the PAM line from the config
-grep pam_esximfa /etc/pam.d/system-auth-tally   # confirm exempt= lists breakglass
+esximfa config-check                   # confirms what will be in force
+/opt/eyemfa/bin/install.sh --boot      # applies it to /etc and the PAM line
 ```
 
-**Layer 2** — guard the source line in `/etc/profile.local`. That file is writable,
-and the installer only adds its stanza when the marker is absent, so a customised
-stanza survives the boot re-apply:
+Account names only (`[A-Za-z0-9_.,-]`): both layers reject anything else and fall
+back to `vpxuser,dcui`, because PAM splits this value into module arguments and an
+unvalidated one could append options of its own. Keep `vpxuser` and `dcui` in the
+list — gating them breaks vCenter management and the DCUI respectively.
 
-```sh
-# --- eye-mfa begin (managed, do not edit) ---
-case "${USER:-}" in
-  breakglass) ;;                                   # break-glass: no second factor
-  *) [ -r /opt/eyemfa/bin/mfa-profile.sh ] && . /opt/eyemfa/bin/mfa-profile.sh ;;
-esac
-# --- eye-mfa end ---
-```
+This used to need a second, manual step: layer 2 kept its own hardcoded list, so an
+account exempted in the PAM line was still refused an interactive shell unless you
+also hand-edited a `case` guard into `/etc/profile.local`. Two places to keep in
+step, and the second easy to forget. Layer 2 now reads `EXEMPT_USERS` from the same
+applied config, with the same validation and the same fallback, so the two cannot
+disagree — and `config-check` reports whether your edit is actually in force.
 
-Verified on ESXi: `$USER` is populated in a login shell (`USER=[root]`, `$0=-sh`),
-and the `case` construct works in busybox `ash`.
+**Measured end to end** on ESXi 8.0U3 build-24677879, with the stock
+`/etc/profile.local` stanza and no hand-editing: a `breakglass` account listed in
+`EXEMPT_USERS` logs in over SSH with **no** `Verification code:` prompt and reaches
+a shell, while `root` on the same host is still challenged and needs a valid code.
+Removing the account from `EXEMPT_USERS` and re-applying denies it at layer 1
+outright (`Permission denied`), because it is unenrolled — so the config is
+genuinely what drives the decision.
 
 ### Check both halves landed
 
@@ -211,19 +206,22 @@ ssh breakglass@<esxi>          # expect NO code prompt, straight to a shell
   `pam_esximfa: exempt user=breakglass svc=… rhost=…`. A break-glass login outside
   an incident is itself an incident.
 
-### Known rough edge
+### Why one list and not two
 
-Needing to edit `profile.local` by hand is a wart, and the obvious fix — have
-`mfa-profile.sh` read `EXEMPT_USERS` from the config — is deliberately **not**
-made. Layer 2's independent, hardcoded list is what stopped an exempt-but-unenrolled
-account from getting an interactive shell back when the config was writable off-host;
-keeping the two lists independent keeps that property, at the cost of this manual
-step. Follow both steps above.
+Layer 2 runs in the logging-in user's shell, which makes it look as though it should
+not be able to read a root-owned `0600` config at all — that was the objection to
+this fix for a long time. It is wrong, and measurably so: on ESXi an account that
+can obtain a shell holds the Admin role and **its shell runs euid 0** whatever
+`/etc/passwd` says. Measured on 8.0U3 with a fresh local account — `uid 1000`,
+`euid 0`, `/etc/shadow` readable — while an account with no role assigned is refused
+login outright. There are no unprivileged shell users on an ESXi host, so there is
+no permission barrier for layer 2 to trip over.
 
-**Integration untested end to end.** Both dependencies are verified individually
-(`$USER` in a login shell, the `case` guard under `ash`, and layer 1's exempt
-short-circuit ahead of the enrolment probe), but the combination has not been
-exercised with MFA installed on a host.
+Layer 2 reads the copy under `/etc`, not the canonical file, on purpose:
+`write_conf()` refreshes `/etc` immediately before `patch_pam()` rebuilds the PAM
+line, so layer 2 sees exactly the snapshot layer 1 was built from. An edit you have
+not applied yet changes neither of them — which is the property that makes the two
+lists impossible to desynchronise, and what `config-check` reports on.
 
 ---
 

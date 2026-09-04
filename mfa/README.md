@@ -125,7 +125,8 @@ Before you enforce anything, create a named local account that bypasses MFA — 
 what makes a botched install recoverable, and it is the answer to "can we exempt the
 console?" (you should not: PAM cannot tell a physical console from an iLO/iDRAC one).
 
-Note that it must be exempted in **both** layers — `exempt=` covers layer 1 only.
+Both layers read `EXEMPT_USERS` from the same applied config, so exempting an
+account is one edit plus `install.sh --boot`.
 Procedure and costs:
 [runbook §1.5](../docs/mfa-runbook.md#15-break-glass-account--set-this-up-at-install-time).
 

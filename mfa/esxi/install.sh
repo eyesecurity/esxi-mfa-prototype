@@ -437,11 +437,12 @@ echo
 echo "  Layer 1 (PAM)     : password / keyboard-interactive SSH, console"
 echo "  Layer 2 (profile) : interactive login shells, incl. public-key logins"
 echo
-echo "  Layer 1 exempt (as written to $PAM_FILE): $(effective_exempt)"
-echo "  Those accounts are exempt on every path layer 1 covers, including"
-echo "  'ssh host cmd' and scp, where layer 2 never runs. Anything beyond"
-echo "  vpxuser and dcui also needs guarding in $PROFILE_LOCAL —"
-echo "  'esximfa config-check' verifies both halves."
+echo "  Exempt (as written to $PAM_FILE): $(effective_exempt)"
+echo "  Both layers read that list from the config, so exempting an account is"
+echo "  one edit plus 'install.sh --boot'. Note it exempts them on every path"
+echo "  layer 1 covers, including 'ssh host cmd' and scp: an exemption is a"
+echo "  complete, permanent bypass for that account. 'esximfa config-check'"
+echo "  confirms what is actually in force."
 echo
 echo "  Web UI / vSphere API is NOT second-factored (no prompt channel exists,"
 echo "  and hostd cannot load the module). Those logins are allowed on password"

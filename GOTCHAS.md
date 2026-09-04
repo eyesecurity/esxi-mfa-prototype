@@ -195,8 +195,25 @@ Hosts with a small boot device (USB/SD, under ~32 GB) have **no OSDATA volume**.
 `/bootbank` is the fallback: still persistent, still not a datastore, but ESXi
 alternates bootbanks on upgrade, so **an ESXi update can lose a file stored there**.
 
+**Every ESXi shell user is root.** An account that can obtain a shell holds the
+Admin role, and its shell runs **euid 0** whatever `/etc/passwd` says. Measured on
+8.0U3 with a fresh local account: `uid 1000`, `euid 0`, `/etc/shadow` readable,
+root-owned `0600` files readable and writable. An account created without a role is
+refused login entirely, so there is no unprivileged-shell-user case at all. Two
+consequences: file modes protect nothing from anyone who can log in to the shell,
+and any script that runs in a user's login shell — a `/etc/profile.d`-style hook, a
+PAM-adjacent profile snippet — is running as root, which is worth knowing before you
+reason about what it can read.
+
+**There is no `id`(1).** Not at `/bin/id`, and not a busybox applet — nor `whoami`
+nor `logname`. `$USER` and `$LOGNAME` are both set in a login shell, including for a
+non-root account (measured: both set to the account name, `$0=-sh`), so use
+those. A fallback
+that shells out to `id -un` is dead code that silently resolves to whatever your
+`||` branch says.
+
 **A datastore is not a private place — and the exposure runs both ways.** `chmod
-0600` on a datastore file stops other local users and nobody else. The trap is that
+0600` on a datastore file stops nobody at all, per the finding above. The trap is that
 the list below reads naturally as a list of *readers*, so a design can end up
 protecting the read path and leaving the write path open: hostd serves datastore
 files as root in both directions, the Host Client browser uploads, and
