@@ -37,6 +37,7 @@ reverses that trade for operators who rate lockout the greater risk.
 """
 
 import base64
+import difflib
 import errno
 import getpass
 import glob
@@ -47,6 +48,7 @@ import os
 import secrets
 import struct
 import sys
+import textwrap
 import time
 
 STORE_DIRNAME = "eye-mfa"
@@ -106,6 +108,19 @@ CONF_BOUNDS = {
 CONF_CHOICES = {
     "ON_TAMPER": ("deny", "allow"),
 }
+
+# Read by install.sh with sed, not by load_conf — so load_conf treats them as
+# unknown and skips them. config-check needs the union, or it would report a
+# correctly-spelled EXEMPT_USERS as an unknown setting.
+INSTALLER_KEYS = ("EXEMPT_USERS",)
+
+# Layer 2 keeps its own hardcoded exempt list rather than reading the config; see
+# the runbook's break-glass section for why that stays independent. config-check
+# knows the list so it can tell an operator when the two have diverged.
+LAYER2_EXEMPT = ("vpxuser", "dcui")
+
+_NAME_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                  "abcdefghijklmnopqrstuvwxyz0123456789_.,-")
 
 
 class TamperError(Exception):
@@ -1143,6 +1158,207 @@ def cmd_reseal(args):
     return 0
 
 
+def _config_check_finish(problems, values, path, quiet):
+    """Render a config-check report. Exit 1 if anything needs an operator."""
+    errors = sum(1 for sev, _ in problems if sev == "ERROR")
+    warns = sum(1 for sev, _ in problems if sev == "WARN")
+    shown = [p for p in problems if not (quiet and p[0] == "note")]
+
+    if not quiet:
+        print("config-check: %s" % path)
+    for sev, msg in shown:
+        label = {"ERROR": "ERROR", "WARN": "WARN ", "note": "note "}[sev]
+        wrapped = textwrap.wrap(msg, 74) or [""]
+        print("  %s %s" % (label, wrapped[0]))
+        for continuation in wrapped[1:]:
+            print("        %s" % continuation)
+    if not quiet and not problems:
+        print("  ok    %d setting(s), no problems found" % len(values))
+    if not quiet and (errors or warns):
+        print()
+        print("  %d error(s), %d warning(s). Apply with: install.sh --boot"
+              % (errors, warns))
+    return 1 if (errors or warns) else 0
+
+
+def cmd_config_check(args):
+    """config-check [path] [--quiet] — validate the config before it takes effect.
+
+    This exists for the typo. Unknown keys are ignored in silence, and
+    EXEMPT_USERS is not even one of load_conf's keys — install.sh reads it
+    separately with sed — so `EXEMPT_USER=...`, one letter short, parses as
+    nothing at all: the installer falls back to its default and a break-glass
+    account quietly loses its layer 1 exemption. That account exists specifically
+    to survive a lockout, so losing it without a word is the worst thing this file
+    can do. Nothing else in the system would have told you.
+
+    --quiet prints only problems, for the boot path. Exit 1 if anything was found.
+    """
+    quiet = "--quiet" in args
+    positional = [a for a in args if not a.startswith("--")]
+    if positional:
+        path = positional[0]
+    else:
+        try:
+            path = conf_path()
+        except RuntimeError as exc:
+            print("esximfa: %s" % exc, file=sys.stderr)
+            return 3
+
+    problems = []
+
+    def report(sev, msg):
+        problems.append((sev, msg))
+
+    try:
+        with open(path) as fh:
+            lines = fh.readlines()
+    except FileNotFoundError:
+        if not quiet:
+            print("config-check: %s" % path)
+            print("  note  the file does not exist, so every setting takes its "
+                  "default and")
+            print("        the layer 1 exempt list will be '%s'."
+                  % ",".join(LAYER2_EXEMPT))
+            print("        install.sh creates it on its next run.")
+        return 0
+    except OSError as exc:
+        print("esximfa: cannot read %s: %s" % (path, exc), file=sys.stderr)
+        return 3
+
+    known = set(DEFAULTS) | set(INSTALLER_KEYS)
+    seen, values = {}, {}
+
+    for lineno, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            report("WARN", "line %d is not KEY=VALUE and is ignored: %s"
+                   % (lineno, line))
+            continue
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip().strip('"').strip("'")
+        if key not in known:
+            hint = difflib.get_close_matches(key, sorted(known), 1, 0.7)
+            report("ERROR", "line %d: unknown setting %s. Unknown keys are "
+                            "ignored without complaint, so this has no effect at "
+                            "all.%s" % (lineno, key,
+                                        " Did you mean %s?" % hint[0] if hint else ""))
+            continue
+        seen.setdefault(key, []).append(lineno)
+        # Mirror each consumer's real behaviour, so the checks below analyse the
+        # value that will actually be used: install.sh's sed takes the FIRST
+        # matching line, load_conf overwrites and so takes the LAST.
+        if key in INSTALLER_KEYS:
+            values.setdefault(key, value)
+        else:
+            values[key] = value
+
+    for key, linenos in sorted(seen.items()):
+        if len(linenos) < 2:
+            continue
+        where = ", ".join(str(n) for n in linenos)
+        if key in INSTALLER_KEYS:
+            report("ERROR", "%s appears %d times (lines %s). install.sh uses the "
+                            "FIRST and ignores the rest, which is not what a "
+                            "second line looks like it does."
+                   % (key, len(linenos), where))
+        else:
+            report("WARN", "%s appears %d times (lines %s); the LAST one wins."
+                   % (key, len(linenos), where))
+
+    for key, value in sorted(values.items()):
+        if key in DEFAULTS and isinstance(DEFAULTS[key], int):
+            try:
+                number = int(value)
+            except ValueError:
+                report("ERROR", "%s=%r is not a number, so the default %s is used "
+                                "instead." % (key, value, DEFAULTS[key]))
+                continue
+            lo, hi = CONF_BOUNDS[key]
+            if not lo <= number <= hi:
+                report("WARN", "%s=%d is outside %d..%d and will be clamped to %d."
+                       % (key, number, lo, hi, max(lo, min(hi, number))))
+        elif key in CONF_CHOICES and value not in CONF_CHOICES[key]:
+            report("ERROR", "%s=%r is not one of %s, so the default %r is used "
+                            "instead." % (key, value, "|".join(CONF_CHOICES[key]),
+                                          DEFAULTS[key]))
+
+    exempt = values.get("EXEMPT_USERS")
+    if exempt is None:
+        report("note", "EXEMPT_USERS is not set, so the layer 1 exempt list will "
+                       "be '%s'. A break-glass account has to be listed here to "
+                       "be exempt." % ",".join(LAYER2_EXEMPT))
+    elif not exempt:
+        report("WARN", "EXEMPT_USERS is empty, so install.sh falls back to '%s'."
+               % ",".join(LAYER2_EXEMPT))
+    else:
+        bad = sorted({c for c in exempt if c not in _NAME_CHARS})
+        if bad:
+            report("ERROR", "EXEMPT_USERS contains %s, which cannot appear in an "
+                            "account list. install.sh rejects the whole value and "
+                            "falls back to '%s' — dropping every exemption you "
+                            "meant to set. PAM splits this into module arguments, "
+                            "which is why it is not free-form."
+                   % (", ".join(repr(c) for c in bad), ",".join(LAYER2_EXEMPT)))
+            # The value is discarded wholesale, so nothing below it applies.
+            return _config_check_finish(problems, values, path, quiet)
+
+        names = [n for n in exempt.split(",") if n]
+        for required in LAYER2_EXEMPT:
+            if required not in names:
+                why = {"vpxuser": "vCenter's account authenticates continuously, "
+                                  "so gating it breaks vCenter management",
+                       "dcui": "the console process uses this account, so gating "
+                               "it breaks the DCUI"}[required]
+                report("WARN", "EXEMPT_USERS does not list %s: %s."
+                       % (required, why))
+
+        # Only the names an operator added: vpxuser does not exist until vCenter
+        # takes the host over, and dcui is a service account, so their absence
+        # from /etc/passwd says nothing. A misspelled break-glass name, on the
+        # other hand, is silent everywhere else and is the whole point of this.
+        extra = [n for n in names if n not in LAYER2_EXEMPT]
+        try:
+            with open("/etc/passwd") as fh:
+                local = {l.split(":", 1)[0] for l in fh if ":" in l}
+        except OSError:
+            local = None
+        if local:
+            for name in extra:
+                if name not in local:
+                    report("WARN", "EXEMPT_USERS lists %r, which is not a local "
+                                   "account. A misspelled name is not an error "
+                                   "anywhere else — it simply exempts nobody."
+                           % name)
+
+        # An account exempt in layer 1 but not guarded in layer 2 is refused an
+        # interactive shell: layer 2 probes enrolment itself, and an exempt account
+        # is deliberately never enrolled. This is the step the runbook warns about,
+        # and the one most likely to be skipped.
+        if extra:
+            try:
+                profile = open("/etc/profile.local").read()
+            except OSError:
+                profile = None
+            if profile is None:
+                report("note", "layer 2 keeps its own exempt list, so %s must also "
+                               "be guarded in /etc/profile.local or it is refused "
+                               "an interactive shell. See the runbook's "
+                               "break-glass section." % ", ".join(extra))
+            else:
+                ungated = [n for n in extra if n not in profile]
+                if ungated:
+                    report("ERROR", "%s is exempt in layer 1 but not guarded in "
+                                    "/etc/profile.local, so layer 2 treats it as "
+                                    "unenrolled and refuses it an interactive "
+                                    "shell. Exempting an account takes both steps."
+                           % ", ".join(ungated))
+
+    return _config_check_finish(problems, values, path, quiet)
+
+
 def cmd_confpath(args):
     """confpath — print the canonical config path.
 
@@ -1167,6 +1383,7 @@ def main(argv):
         "status": cmd_status,
         "keypath": cmd_keypath,
         "confpath": cmd_confpath,
+        "config-check": cmd_config_check,
         "migrate": cmd_migrate,
         "reseal": cmd_reseal,
         "unenroll": cmd_unenroll,

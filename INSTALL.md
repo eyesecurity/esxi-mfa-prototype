@@ -418,8 +418,13 @@ esac
 ### Prove it, before you need it
 
 ```sh
+esximfa config-check            # expect no errors: it checks BOTH halves
 ssh breakglass@<esxi-host>      # expect NO code prompt, straight to a shell
 ```
+
+`config-check` is the only thing that looks at the config and `/etc/profile.local`
+together, so it is what catches the half-done exemption — the failure mode where the
+account works for `ssh host 'cmd'` but is refused an interactive shell.
 
 ### What it costs
 
@@ -454,6 +459,20 @@ normally `/vmfs/volumes/OSDATA-<uuid>/eye-mfa/esximfa.conf`. **Edit that copy**,
 `/etc/eye-mfa/`, which is a ramdisk rebuilt from it at every boot. It is not on the
 datastore on purpose: `EXEMPT_USERS` is policy, and a datastore is writable through
 hostd without a host shell.
+
+```sh
+vi $(esximfa confpath)
+esximfa config-check                  # do not skip this
+/opt/eyemfa/bin/install.sh --boot     # apply
+```
+
+**`config-check` before every apply.** Unknown keys are ignored in silence and
+`EXEMPT_USERS` is read by the installer rather than the helper, so `EXEMPT_USER=`
+— one letter short — parses as nothing, the installer falls back to its default, and
+a break-glass account loses its exemption without a word. `config-check` also
+verifies the `/etc/profile.local` half of an exemption, catches names that are not
+local accounts, reports duplicate keys and says which copy wins, and lists values
+that will be clamped.
 
 | Setting | Default | Notes |
 | --- | --- | --- |

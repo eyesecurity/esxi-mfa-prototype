@@ -22,10 +22,12 @@ Usage:  python3 test_store_integrity.py
 """
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -375,6 +377,77 @@ try:
           MFA._store_tag(key, store) != MFA._store_tag(other, store))
 finally:
     h.close()
+
+# =====================================================================
+print("\n=== config-check catches what nothing else reports ===")
+
+
+def config_check(text=None, path=None, quiet=False):
+    """Run config-check over `text`, returning (rc, output)."""
+    h = Host()
+    try:
+        target = path or os.path.join(h.dir, "under-test.conf")
+        if text is not None:
+            with open(target, "w") as fh:
+                fh.write(text)
+        args = [target] + (["--quiet"] if quiet else [])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = MFA.cmd_config_check(args)
+        return rc, buf.getvalue()
+    finally:
+        h.close()
+
+
+rc, out = config_check("TOTP_SKEW_STEPS=1\nON_TAMPER=deny\n"
+                       "EXEMPT_USERS=vpxuser,dcui\n")
+check("a clean config passes quietly", rc == 0 and "no problems" in out, out.strip())
+
+# The motivating case: one letter short, silent everywhere else, and the account
+# it silently un-exempts is the break-glass one.
+rc, out = config_check("EXEMPT_USER=vpxuser,dcui,breakglass\n")
+check("a typo'd key is an ERROR, not silence", rc == 1 and "ERROR" in out, out)
+check("...and it names the key you meant", "Did you mean EXEMPT_USERS?" in out, out)
+
+rc, out = config_check("EXEMPT_USERS=vpxuser allow_unenrolled\n")
+check("the PAM-argument injection value is refused", rc == 1 and "ERROR" in out, out)
+check("...and a discarded value produces no downstream noise",
+      out.count("WARN") == 0, out)
+
+rc, out = config_check("EXEMPT_USERS=vpxuser,dcui,breakglas\n"
+                       "EXEMPT_USERS=vpxuser,dcui,breakglass\n")
+check("a duplicated installer key is an ERROR", "appears 2 times" in out, out)
+check("...and the FIRST value is the one analysed, as install.sh does",
+      "'breakglas'" in out and "'breakglass'" not in out, out)
+
+rc, out = config_check("TOTP_DIGITS=6\nTOTP_DIGITS=8\n")
+check("a duplicated helper key warns that the LAST wins",
+      "the LAST one wins" in out, out)
+
+rc, out = config_check("TOTP_SKEW_STEPS=100000\n")
+check("an out-of-range value reports the clamp",
+      rc == 1 and "clamped to 10" in out, out)
+
+rc, out = config_check("THROTTLE_MAX_FAILS=abc\n")
+check("a non-numeric value reports the fallback",
+      rc == 1 and "is not a number" in out, out)
+
+rc, out = config_check("ON_TAMPER=maybe\n")
+check("an invalid choice reports the fallback",
+      rc == 1 and "not one of deny|allow" in out, out)
+
+rc, out = config_check("EXEMPT_USERS=dcui\n")
+check("dropping vpxuser from the exempt list warns about vCenter",
+      "does not list vpxuser" in out, out)
+
+rc, out = config_check(None, path="/nonexistent/esximfa.conf")
+check("a missing config is not an error (defaults apply)", rc == 0, out)
+
+rc, out = config_check("EXEMPT_USER=x\n", quiet=True)
+check("--quiet still reports errors", rc == 1 and "ERROR" in out, out)
+rc, out = config_check("EXEMPT_USERS=vpxuser,dcui\n", quiet=True)
+check("--quiet says nothing when there is nothing to say",
+      rc == 0 and out.strip() == "", repr(out))
 
 # =====================================================================
 passed = sum(1 for _, ok, _ in results if ok)

@@ -68,8 +68,30 @@ for arg in "$@"; do
 	esac
 done
 
-log() { [ "$BOOT" = "1" ] && logger -t eyemfa-install "$*" || echo "$*"; }
+# --boot is normally called from rc.local.d with no terminal, where syslog is the
+# only place a message can go. But it is also the documented way to apply a config
+# change by hand, and in that mode it used to print nothing at all — including the
+# warning when EXEMPT_USERS was rejected, which is exactly the message an operator
+# editing the config needs to see. So: syslog always, and the terminal too when
+# there is one.
+log() {
+	if [ "$BOOT" = "1" ]; then
+		logger -t eyemfa-install "$*"
+		[ -t 1 ] && echo "$*"
+	else
+		echo "$*"
+	fi
+	return 0
+}
 die() { log "ERROR: $*"; exit 1; }
+
+# What the PAM line actually carries, read back from the file rather than from the
+# variable we hoped we wrote. This is the one line that tells an operator whether
+# their break-glass edit took effect.
+effective_exempt() {
+	sed -n 's/^auth.*pam_esximfa\.so .*exempt=\([^ ]*\).*/\1/p' "$PAM_FILE" \
+		2>/dev/null | sed -n '1p'
+}
 
 # --- preflight ---------------------------------------------------------------
 
@@ -191,6 +213,21 @@ EOF
 	chmod 0600 "$CONF"
 }
 
+# Validate the config before it takes effect. Not fatal: a config we cannot parse
+# still falls back to safe defaults, and refusing to install over it would be worse
+# than saying so. At boot the output goes through log(), so it reaches syslog.
+check_conf() {
+	if [ "$BOOT" = "1" ]; then
+		"$HELPER" config-check --quiet 2>&1 | while IFS= read -r line; do
+			[ -n "$line" ] && log "config-check: $line"
+		done
+	else
+		"$HELPER" config-check || true
+		echo
+	fi
+	return 0
+}
+
 # A store that is not authenticated by the seed key means logins are being refused
 # (ON_TAMPER=deny), which is not a state to discover from user reports. Say it at
 # install time and at every boot.
@@ -249,7 +286,7 @@ patch_pam() {
 	want="auth     $ctl  $MODULE exempt=$exempt tries=3"
 
 	if grep -qF "$want" "$PAM_FILE" 2>/dev/null; then
-		log "PAM: already wired ($MODE)"
+		log "PAM: already wired ($MODE), exempt=$exempt"
 		return 0
 	fi
 
@@ -320,6 +357,7 @@ install_boot_hook() {
 
 if [ "$BOOT" = "1" ]; then
 	write_conf
+	check_conf
 	check_key
 	check_store_tag
 	patch_pam
@@ -332,6 +370,7 @@ fi
 check_clock
 warn_secure_boot
 write_conf
+check_conf
 
 echo
 echo "ESXi MFA installer"
@@ -397,6 +436,12 @@ echo "      $HELPER keypath | xargs cat        # store in the password manager"
 echo
 echo "  Layer 1 (PAM)     : password / keyboard-interactive SSH, console"
 echo "  Layer 2 (profile) : interactive login shells, incl. public-key logins"
+echo
+echo "  Layer 1 exempt (as written to $PAM_FILE): $(effective_exempt)"
+echo "  Those accounts are exempt on every path layer 1 covers, including"
+echo "  'ssh host cmd' and scp, where layer 2 never runs. Anything beyond"
+echo "  vpxuser and dcui also needs guarding in $PROFILE_LOCAL —"
+echo "  'esximfa config-check' verifies both halves."
 echo
 echo "  Web UI / vSphere API is NOT second-factored (no prompt channel exists,"
 echo "  and hostd cannot load the module). Those logins are allowed on password"

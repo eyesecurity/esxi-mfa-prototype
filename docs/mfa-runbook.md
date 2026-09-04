@@ -174,6 +174,22 @@ esac
 Verified on ESXi: `$USER` is populated in a login shell (`USER=[root]`, `$0=-sh`),
 and the `case` construct works in busybox `ash`.
 
+### Check both halves landed
+
+```sh
+esximfa config-check
+```
+
+Expect no errors. It reads the exempt list from the config *and* looks for the
+matching guard in `/etc/profile.local`, so it is the one command that sees both
+halves of an exemption — which is what makes this the step worth running rather
+than eyeballing.
+
+```sh
+/opt/eyemfa/bin/install.sh --boot     # apply, and print the effective exempt list
+grep pam_esximfa /etc/pam.d/system-auth-tally
+```
+
 ### Then prove it, before you need it
 
 ```sh
@@ -220,6 +236,7 @@ esximfa enroll <user> --force   # re-enrol; invalidates old authenticator + code
 esximfa test <user>             # prove a code verifies, changes nothing
 esximfa keypath                 # where the seed key lives
 esximfa confpath                # where the canonical config lives
+esximfa config-check            # validate the config BEFORE applying it
 esximfa migrate                 # seal plaintext seeds + authenticate the store
 esximfa reseal                  # (re)authenticate the store; upgrade path
 esximfa unenroll <user>         # NOTE: unenrolled accounts are DENIED on SSH/console
@@ -235,6 +252,40 @@ root, so a config kept there is writable by anyone who reaches that channel with
 a host shell — enough to exempt an account of their own at the next boot. Same
 reasoning as the key, so **back the config up with the key**. Details:
 [design doc](esxi-mfa-design.md#the-config-is-not-on-the-datastore-either).
+
+### Changing the config
+
+```sh
+vi $(esximfa confpath)
+esximfa config-check                  # catch what is otherwise silent
+/opt/eyemfa/bin/install.sh --boot     # apply: rewrites /etc and the PAM line
+```
+
+**Run `config-check` before you apply, every time.** It exists for one failure in
+particular: unknown keys are ignored without complaint, and `EXEMPT_USERS` is not a
+key the helper reads at all — the installer picks it up separately — so
+`EXEMPT_USER=` one letter short parses as *nothing*, the installer falls back to
+`vpxuser,dcui`, and **a break-glass account silently loses its exemption**. Nothing
+else in the system would have mentioned it, and the account you created to survive a
+lockout simply stops working. It also flags:
+
+- an `EXEMPT_USERS` value the installer will reject outright (it has to be an
+  account list, because PAM splits it into module arguments) — and the fallback
+  drops *every* exemption you meant to set;
+- a name that is not a local account, which is how a misspelled break-glass account
+  looks;
+- an exempt account with no matching guard in `/etc/profile.local`, i.e. the half of
+  the [break-glass procedure](#15-break-glass-account--set-this-up-at-install-time)
+  that is easiest to skip;
+- duplicate keys, saying which copy actually wins — the installer takes the *first*
+  `EXEMPT_USERS` and the helper takes the *last* of everything else;
+- values that will be clamped, and `vpxuser` or `dcui` missing from the exempt list.
+
+`install.sh --boot` runs it too, and **now prints to the terminal as well as syslog
+when you run it by hand**. It used to be silent in that mode — including when it
+rejected your `EXEMPT_USERS` — which is a poor property for the command that applies
+a security change. It finishes by reporting the exempt list it actually wrote into
+the PAM file, read back from the file rather than from what it meant to write.
 
 ---
 
@@ -457,6 +508,8 @@ and *tested* before you enforce anything.
 | `esximfa status` shows `tag: *** INVALID ***`, logins refused | The store was modified by something that does not hold the seed key — a forged enrolment, an injected bypass code, a rewound counter. **Treat it as an incident**, not a fault: the store is reachable from the Host Client datastore browser and `/folder?dsName=…`. Do not `reseal` it until you know what changed; get in with the break-glass account or `ssh -i <key> host 'cmd'`. |
 | `esximfa status` shows `tag: *** MISSING ***`, logins refused | The store carries no authentication tag. Expected exactly once, on a host upgraded from a version that predates store authentication — run `esximfa reseal` (the installer does this for you). Otherwise the tag was stripped, which is the same problem as the row above. |
 | `esximfa status` shows `seed: *** N unsealed plaintext seed(s) ***` | Enrolments that predate sealing. They are refused, because a plaintext seed needs no key to write. `esximfa migrate` seals them. |
+| An exemption you added had no effect | Almost always a key that was silently ignored — `EXEMPT_USER` for `EXEMPT_USERS`, or a value the installer rejected as not-an-account-list. `esximfa config-check` names it; nothing else does. |
+| A break-glass account is refused an interactive shell but works for `ssh host 'cmd'` | It is exempt in layer 1 and not guarded in layer 2. Both halves are needed — see [§1.5](#15-break-glass-account--set-this-up-at-install-time), and `config-check` reports it. |
 | Everyone denied right after editing the config | A malformed value no longer does this (bad values are reported and the default kept), but an `EXEMPT_USERS` the installer rejected will have fallen back to `vpxuser,dcui`, dropping a break-glass exemption. Check `grep pam_esximfa /etc/pam.d/system-auth-tally`. |
 | `esximfa status` shows `key: ... is missing` | The seed key is gone. Sealed seeds cannot be decrypted and MFA is **failing open**. If it went missing across a reboot, check it is on OSDATA and not `/etc` — `/etc` does not persist new files. See [§2.5](#25-the-seed-key--back-it-up-now). |
 | `Verification code:` then `WARNING: MFA verification error — second factor NOT enforced` | Layer 2 saw rc 3 from the helper: an internal error, so it failed open. Almost always the seed key — run `esximfa status`. Other causes: the store unreadable, or no datastore matched by `find_store_dir()`. |

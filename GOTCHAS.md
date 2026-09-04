@@ -301,6 +301,17 @@ a 6-digit secret is brute-forceable given enough connections. Throttle TOTP only
 if bypass codes were throttled too, an attacker could lock the real operator out of
 the host by burning attempts.
 
+**A config key you spell wrong is ignored, not reported — and that can be the
+lockout.** This one is general: if a config parser skips keys it does not recognise,
+every typo is silent, and the cost depends entirely on what the missing setting was
+protecting. Here `EXEMPT_USER=` instead of `EXEMPT_USERS=` meant the exempt list
+fell back to its default, which un-exempted the break-glass account — the account
+whose entire purpose is surviving a lockout. Two consumers reading the same file
+with different rules made it worse: the installer takes the *first* matching line
+and the helper takes the *last*, so a duplicated key behaves differently depending
+on who reads it. If you build something like this, validate the file against the
+union of keys every consumer uses, and warn on the ones nobody does.
+
 **Any secret you keep on the host is readable by root.** This class of control defends
 against stolen credentials, not against an already-rooted host — and a root shell can
 also simply delete the PAM line. Say so out loud rather than implying more.
