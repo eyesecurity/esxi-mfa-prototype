@@ -84,10 +84,12 @@ for what sealing does and does not buy.
 ```
 esxi/pam_esximfa.c      layer 1 (C, VIB-delivered — execInstalledOnly requires it)
 esxi/mfa-profile.sh     layer 2
-esxi/esximfa            TOTP enrol/verify/status/migrate, seed sealing, QR encoder
+esxi/esximfa            TOTP enrol/verify/status/config-check/reseal/migrate, seed
+                        sealing, store authentication, QR encoder
 esxi/qrcode_mini.py     pure-Python QR (ESXi has no qrcode module)
 esxi/install.sh         wiring, with a safety gate; --boot re-applies at boot
-esxi/uninstall.sh       removes enforcement; --purge also deletes secrets + key
+esxi/uninstall.sh       removes enforcement; --purge also deletes the store, the key
+                        and the config
 build-vib.sh            compile + package (runs on a Linux build machine)
 mkvib.py                VIB/offline-bundle packager — stdlib-only, no vibauthor
 tests/                  seed sealing, store authentication, layer-2 exemption,

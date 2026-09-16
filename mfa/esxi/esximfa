@@ -720,8 +720,8 @@ def cmd_enroll(args):
     force = "--force" in args
     ascii_only = "--ascii" in args
 
-    # Before the lock: the key lives under /etc and has nothing to do with the
-    # store, and failing here must not leave a half-written store behind.
+    # Before the lock: the key lives on OSDATA rather than beside the store, and
+    # failing here must not leave a half-written store behind.
     try:
         key_file, key_created = create_key()
         key = load_key()

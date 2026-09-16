@@ -4,7 +4,7 @@
 #   install.sh                enrol, prove it works, then enforce
 #   install.sh --boot         re-apply config only (called from rc.local.d)
 #   install.sh --enforce      skip the interactive proof (unattended; risky)
-#   install.sh --mode optional|requisite
+#   install.sh --mode=optional|requisite
 #
 # The safety gate matters more than anything else here. The console and DCUI
 # traverse the same PAM stack as SSH, so an MFA module that rejects everyone locks
@@ -119,8 +119,8 @@ check_clock() {
 	return 0
 }
 
-# The seeds are useless without the key, and the key lives on a ramdisk. If
-# auto-backup.sh never ran, a reboot loses it: every sealed seed becomes
+# The seeds are useless without the key, and the key is the one piece of state a
+# datastore backup will not bring back. Lose it and every sealed seed becomes
 # undecryptable and MFA fails OPEN — silently, which is the whole problem. Detect
 # that and say so, at boot as well as at install.
 check_key() {
@@ -203,7 +203,7 @@ THROTTLE_WINDOW=900
 ON_TAMPER=deny
 # Accounts exempt from layer 1, comma-separated. Account names only — anything
 # else is rejected by the installer, because PAM splits this into module
-# arguments. Remember that layer 2 keeps its own list.
+# arguments. Layer 2 reads this same list, so one edit covers both layers.
 #EXEMPT_USERS=vpxuser,dcui
 EOF
 		chmod 0600 "$canon"
