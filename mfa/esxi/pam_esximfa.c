@@ -84,7 +84,6 @@
 #define HELPER_NOENROLL  2
 #define HELPER_ERROR     3
 #define HELPER_TAMPER    4
-#define HELPER_TAMPER    4
 
 struct opts {
     int require_enrollment; /* deny accounts with no seed (blocks backdoor accounts) */
@@ -348,12 +347,6 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
         if (rc == HELPER_OK) {
             verdict = PAM_SUCCESS;
             break;
-        }
-        if (rc == HELPER_TAMPER) {
-            syslog(LOG_AUTH | LOG_CRIT,
-                   "pam_esximfa: DENY store not authenticated mid-verify user=%s "
-                   "svc=%s", user, svc ? svc : "?");
-            return PAM_AUTH_ERR;
         }
         if (rc == HELPER_TAMPER) {
             syslog(LOG_AUTH | LOG_CRIT,
