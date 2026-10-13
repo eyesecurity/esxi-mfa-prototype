@@ -165,7 +165,7 @@ files_to_save=$(find /etc -follow -type f -name '.#*' | sed -e 's,.#\(.*\),\1,g'
 ```
 
 `/etc/profile.local` has a `.#profile.local`. `/etc/rc.local.d/` has a `.#local.sh`.
-A **freshly created** directory such as `/etc/eye-mfa/` has no markers at all, and
+A **freshly created** directory such as `/etc/esxi-mfa/` has no markers at all, and
 that namespace is not writable, so **you cannot opt a new file in**. Anything you
 create under `/etc` is silently gone after a reboot.
 

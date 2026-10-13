@@ -3,8 +3,8 @@
 
 Covers the sealing construction itself, the key file, and the two paths that must
 keep working after sealing was introduced: a legacy plaintext store, and `migrate`
-converting one. The store and key locations are redirected with EYE_MFA_STORE_DIR
-and EYE_MFA_KEY_FILE so nothing touches a real host.
+converting one. The store and key locations are redirected with ESXI_MFA_STORE_DIR
+and ESXI_MFA_KEY_FILE so nothing touches a real host.
 
 Store *authentication* — that content the key did not produce is refused — is
 covered separately in test_store_integrity.py. It shows up here only where it
@@ -123,24 +123,24 @@ check("truncated envelope is refused",
 print()
 print("=== key file ===")
 
-tmp = tempfile.mkdtemp(prefix="eyemfa-test-")
+tmp = tempfile.mkdtemp(prefix="esximfa-test-")
 try:
     # Key location resolution. The key must never land on the datastore, and must
     # never land in /etc either — ESXi's auto-backup.sh does not persist new files
     # there, so a reboot silently loses it and MFA fails open.
-    os.environ["EYE_MFA_KEY_DIR"] = os.path.join(tmp, "osdata", "eye-mfa")
-    check("EYE_MFA_KEY_DIR is honoured",
-          MFA.key_path() == os.path.join(tmp, "osdata", "eye-mfa", "seed.key"))
+    os.environ["ESXI_MFA_KEY_DIR"] = os.path.join(tmp, "osdata", "esxi-mfa")
+    check("ESXI_MFA_KEY_DIR is honoured",
+          MFA.key_path() == os.path.join(tmp, "osdata", "esxi-mfa", "seed.key"))
     check("resolved key path is not under /etc",
           not MFA.key_path().startswith("/etc/"))
     check("resolved key path is not on a datastore",
           "/vmfs/volumes/datastore" not in MFA.key_path())
-    del os.environ["EYE_MFA_KEY_DIR"]
+    del os.environ["ESXI_MFA_KEY_DIR"]
 
-    key_file = os.path.join(tmp, "osdata", "eye-mfa", "seed.key")
-    os.environ["EYE_MFA_KEY_FILE"] = key_file
-    os.environ["EYE_MFA_STORE_DIR"] = os.path.join(tmp, "store")
-    check("EYE_MFA_KEY_FILE overrides the directory search",
+    key_file = os.path.join(tmp, "osdata", "esxi-mfa", "seed.key")
+    os.environ["ESXI_MFA_KEY_FILE"] = key_file
+    os.environ["ESXI_MFA_STORE_DIR"] = os.path.join(tmp, "store")
+    check("ESXI_MFA_KEY_FILE overrides the directory search",
           MFA.key_path() == key_file)
     check("fallback flag is false for an OSDATA-style path",
           MFA.key_is_on_fallback() is False)
@@ -294,9 +294,9 @@ try:
                                                int(time.time()) // 30)]) == 4)
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
-    os.environ.pop("EYE_MFA_KEY_FILE", None)
-    os.environ.pop("EYE_MFA_KEY_DIR", None)
-    os.environ.pop("EYE_MFA_STORE_DIR", None)
+    os.environ.pop("ESXI_MFA_KEY_FILE", None)
+    os.environ.pop("ESXI_MFA_KEY_DIR", None)
+    os.environ.pop("ESXI_MFA_STORE_DIR", None)
 
 print()
 print("passed %d/%d" % (sum(results), len(results)))

@@ -47,7 +47,7 @@ class Layer2:
     """A copy of the shipped script wired to a temp config and a fake helper."""
 
     def __init__(self, conf_text, probe_rc=0, verify_rc=0):
-        self.dir = tempfile.mkdtemp(prefix="eyemfa-layer2-")
+        self.dir = tempfile.mkdtemp(prefix="esximfa-layer2-")
         self.conf = os.path.join(self.dir, "esximfa.conf")
         with open(self.conf, "w") as fh:
             fh.write(conf_text)
@@ -64,10 +64,10 @@ class Layer2:
         os.chmod(self.helper, 0o755)
 
         script = open(PROFILE).read()
-        script = script.replace("_eye_helper=/opt/eyemfa/bin/esximfa",
-                                "_eye_helper=%s" % self.helper)
-        script = script.replace("_eye_conf=/etc/eye-mfa/esximfa.conf",
-                                "_eye_conf=%s" % self.conf)
+        script = script.replace("_esximfa_helper=/opt/esximfa/bin/esximfa",
+                                "_esximfa_helper=%s" % self.helper)
+        script = script.replace("_esximfa_conf=/etc/esxi-mfa/esximfa.conf",
+                                "_esximfa_conf=%s" % self.conf)
         self.script = os.path.join(self.dir, "mfa-profile.sh")
         with open(self.script, "w") as fh:
             fh.write(script)
@@ -86,7 +86,7 @@ class Layer2:
         marker = "REACHED-SHELL"
         command = ". %s; echo %s" % (self.script, marker)
         env = dict(os.environ, USER=user, PS1="$ ")
-        env.pop("EYE_MFA_PASSED", None)
+        env.pop("ESXI_MFA_PASSED", None)
         env.pop("LOGNAME", None)
 
         pid, fd = pty.fork()

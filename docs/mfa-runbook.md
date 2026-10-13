@@ -70,7 +70,7 @@ Prerequisites: **NTP enabled**, host acceptance level `CommunitySupported`,
 cd /path/to/repo/mfa
 ./build-vib.sh                       # refuses to package if glibc symbols are
                                      # too new; packager is the bundled mkvib.py
-scp dist/*_eyemfa_*.vib root@<esxi>:/tmp/
+scp dist/*_esximfa_*.vib root@<esxi>:/tmp/
 ```
 
 Detail, and how to verify the package before it goes near a host:
@@ -79,7 +79,7 @@ Detail, and how to verify the package before it goes near a host:
 ```sh
 # --- on the ESXi host: install ---
 esxcli software vib install -v /tmp/<file>.vib
-/opt/eyemfa/bin/install.sh
+/opt/esximfa/bin/install.sh
 ```
 
 The installer will:
@@ -108,7 +108,7 @@ ssh root@<esxi>                 # expect: Verification code:  then Password:
 esximfa status                  # enrolment, remaining bypass codes, seed key state
 ```
 
-Expect `key: /vmfs/volumes/OSDATA-<uuid>/eye-mfa/seed.key (ok)` and `sealed` in the
+Expect `key: /vmfs/volumes/OSDATA-<uuid>/esxi-mfa/seed.key (ok)` and `sealed` in the
 SEED column. Then back the key up — see [§2.5](#25-the-seed-key--back-it-up-now).
 
 ---
@@ -140,13 +140,13 @@ Add it to `EXEMPT_USERS` in the canonical config and apply. Both layers read tha
 same list, so there is nothing else to do:
 
 ```sh
-# $(esximfa confpath) — normally /vmfs/volumes/OSDATA-<uuid>/eye-mfa/esximfa.conf
+# $(esximfa confpath) — normally /vmfs/volumes/OSDATA-<uuid>/esxi-mfa/esximfa.conf
 EXEMPT_USERS=vpxuser,dcui,breakglass
 ```
 
 ```sh
 esximfa config-check                   # confirms what will be in force
-/opt/eyemfa/bin/install.sh --boot      # applies it to /etc and the PAM line
+/opt/esximfa/bin/install.sh --boot      # applies it to /etc and the PAM line
 ```
 
 Account names only (`[A-Za-z0-9_.,-]`): both layers reject anything else and fall
@@ -181,7 +181,7 @@ enforcing, so it catches the likeliest mistake — an edit that was never applie
 which leaves *both* layers on the old list rather than half-applying anything.
 
 ```sh
-/opt/eyemfa/bin/install.sh --boot     # apply, and print the effective exempt list
+/opt/esximfa/bin/install.sh --boot     # apply, and print the effective exempt list
 grep pam_esximfa /etc/pam.d/system-auth-tally
 ```
 
@@ -241,8 +241,8 @@ esximfa unenroll <user>         # NOTE: unenrolled accounts are DENIED on SSH/co
 ```
 
 Config lives beside the seed key — `esximfa confpath` prints it, normally
-`/vmfs/volumes/OSDATA-<uuid>/eye-mfa/esximfa.conf`. **Edit that copy**, not
-`/etc/eye-mfa/`, which is a ramdisk rebuilt from it at every boot.
+`/vmfs/volumes/OSDATA-<uuid>/esxi-mfa/esximfa.conf`. **Edit that copy**, not
+`/etc/esxi-mfa/`, which is a ramdisk rebuilt from it at every boot.
 
 It is deliberately **not** on the datastore. `EXEMPT_USERS` is security policy, and
 hostd serves datastore files to the Host Client browser and `/folder?dsName=…` as
@@ -256,7 +256,7 @@ reasoning as the key, so **back the config up with the key**. Details:
 ```sh
 vi $(esximfa confpath)
 esximfa config-check                  # catch what is otherwise silent
-/opt/eyemfa/bin/install.sh --boot     # apply: rewrites /etc and the PAM line
+/opt/esximfa/bin/install.sh --boot     # apply: rewrites /etc and the PAM line
 ```
 
 **Run `config-check` before you apply, every time.** It exists for one failure in
@@ -293,7 +293,7 @@ Seeds in the store are sealed. The key is **not** on the datastore, on purpose:
 
 ```sh
 esximfa keypath
-# /vmfs/volumes/OSDATA-<uuid>/eye-mfa/seed.key      0600, 32 bytes
+# /vmfs/volumes/OSDATA-<uuid>/esxi-mfa/seed.key      0600, 32 bytes
 ```
 
 That is what stops a Host Client datastore download, another cluster host, a SAN/NFS
@@ -305,10 +305,10 @@ backup will not bring back.**
 
 ```sh
 # copy it off-host, into the password manager beside the bypass codes
-ssh -i <key> root@<esxi> 'cat $(/opt/eyemfa/bin/esximfa keypath)'
+ssh -i <key> root@<esxi> 'cat $(/opt/esximfa/bin/esximfa keypath)'
 
 # the config lives in the same place and is policy, so take it too
-ssh -i <key> root@<esxi> 'cat $(/opt/eyemfa/bin/esximfa confpath)'
+ssh -i <key> root@<esxi> 'cat $(/opt/esximfa/bin/esximfa confpath)'
 ```
 
 The key also authenticates the **store**, not just the seeds inside it: a subkey of
@@ -363,10 +363,10 @@ Bypass codes still work while the key is missing — they are hashed independent
 ### 3a. Remove enforcement (no reboot, keeps enrolments)
 
 ```sh
-/opt/eyemfa/bin/uninstall.sh
+/opt/esximfa/bin/uninstall.sh
 ```
 
-Removes the PAM line, the `profile.local` stanza, the boot hook and `/etc/eye-mfa/`,
+Removes the PAM line, the `profile.local` stanza, the boot hook and `/etc/esxi-mfa/`,
 then runs `auto-backup.sh`. It removes only its own lines, so any other tool's hooks
 in the same PAM file survive.
 Enrolment secrets on the datastore are kept — and so is the seed key on OSDATA,
@@ -376,7 +376,7 @@ would turn "secrets kept" into "everyone re-enrols" on the next install.
 ### 3b. Also delete the enrolment secrets
 
 ```sh
-/opt/eyemfa/bin/uninstall.sh --purge
+/opt/esximfa/bin/uninstall.sh --purge
 ```
 
 Removes the store, the seed key **and** the canonical config. Nothing is recoverable
@@ -388,13 +388,13 @@ The tardisk stays busy while **any** long-lived PAM consumer has the module mapp
 and restarting hostd is not enough. So the module must be absent across a boot:
 
 ```sh
-/opt/eyemfa/bin/uninstall.sh --purge      # clears the PAM line AND the boot hook
+/opt/esximfa/bin/uninstall.sh --purge      # clears the PAM line AND the boot hook
 /sbin/auto-backup.sh                       # persist it, or the hook returns at boot
 reboot
 
 # after it comes back
-esxcli software vib remove -n eyemfa
-rm -rf /opt/eyemfa                         # VIB removal leaves empty dirs behind
+esxcli software vib remove -n esximfa
+rm -rf /opt/esximfa                         # VIB removal leaves empty dirs behind
 /sbin/auto-backup.sh
 ```
 
@@ -441,15 +441,15 @@ Two things that will trip you up:
   line. For a durable disarm, also remove the hook and persist:
 
 ```sh
-ssh -i <key> root@<esxi> "sed -i '/eye-mfa begin/,/eye-mfa end/d' /etc/rc.local.d/local.sh; \
-                          sed -i '/eye-mfa begin/,/eye-mfa end/d' /etc/profile.local; \
+ssh -i <key> root@<esxi> "sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/rc.local.d/local.sh; \
+                          sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/profile.local; \
                           /sbin/auto-backup.sh"
 ```
 
 Or just run the uninstaller the same way:
 
 ```sh
-ssh -i <key> root@<esxi> '/opt/eyemfa/bin/uninstall.sh'
+ssh -i <key> root@<esxi> '/opt/esximfa/bin/uninstall.sh'
 ```
 
 ### 4.2 The Web UI is still available
@@ -474,7 +474,7 @@ and *tested* before you enforce anything.
 **Know what a revert costs:**
 
 - It restores the whole VM disk, so **anything on the datastore is lost** — including
-  `/vmfs/volumes/<ds>/eye-mfa/` (the enrolment secrets) and anything else living
+  `/vmfs/volumes/<ds>/esxi-mfa/` (the enrolment secrets) and anything else living
   there. Where OSDATA is a partition of the same virtual disk — the usual nested
   case — the seed key rolls back with it, so you land on a matching key/store pair,
   or on no MFA at all if the snapshot predates the install.
@@ -501,7 +501,7 @@ and *tested* before you enforce anything.
 | --- | --- |
 | "Invalid code" but the code looks right | Clock drift, or replay protection. If the authenticator runs ahead, a future counter may have been accepted, which correctly blocks the current window for up to ~60 s. Wait for the next code; fix NTP. |
 | AD users cannot SSH but can use the Web UI | The known AD issue — unenrolled domain users are denied. See the design doc. |
-| Prompted twice on one login | The `EYE_MFA_PASSED` flag did not propagate. Check `pam_putenv` succeeded in `syslog.log`. |
+| Prompted twice on one login | The `ESXI_MFA_PASSED` flag did not propagate. Check `pam_putenv` succeeded in `syslog.log`. |
 | MFA silently stopped enforcing after a reboot | Either the boot hook did not run — expected under secure boot, where `profile.local` and `rc.local.d` are both skipped — or the seed key was lost, so sealed seeds no longer decrypt and verification fails open. `esximfa status` distinguishes them. |
 | `esximfa status` shows `tag: *** INVALID ***`, logins refused | The store was modified by something that does not hold the seed key — a forged enrolment, an injected bypass code, a rewound counter. **Treat it as an incident**, not a fault: the store is reachable from the Host Client datastore browser and `/folder?dsName=…`. Do not `reseal` it until you know what changed; get in with the break-glass account or `ssh -i <key> host 'cmd'`. |
 | `esximfa status` shows `tag: *** MISSING ***`, logins refused | The store carries no authentication tag. Expected exactly once, on a host upgraded from a version that predates store authentication — run `esximfa reseal` (the installer does this for you). Otherwise the tag was stripped, which is the same problem as the row above. |
@@ -526,13 +526,13 @@ and *tested* before you enforce anything.
 # restore point, before anything (nested/virtualised host: snapshot the VM)
 
 # install
-esxcli software vib install -v /tmp/<file>.vib && /opt/eyemfa/bin/install.sh
+esxcli software vib install -v /tmp/<file>.vib && /opt/esximfa/bin/install.sh
 
 # PANIC: disarm now, from anywhere with the root key
 ssh -i <key> root@<esxi> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally"
 
 # PANIC: durable disarm
-ssh -i <key> root@<esxi> '/opt/eyemfa/bin/uninstall.sh'
+ssh -i <key> root@<esxi> '/opt/esximfa/bin/uninstall.sh'
 
 # PANIC: full rollback, no guest login needed (destroys datastore state)
 #   revert the VM snapshot from the hypervisor — nested/virtualised hosts only

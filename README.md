@@ -57,7 +57,7 @@ through, plus a shell-profile hook. Both are needed, because neither alone is en
 
 **Layer 1 — `pam_esximfa.so`**, the first rule of the `auth` stack in
 `/etc/pam.d/system-auth-tally`. Prompts `Verification code:` through the PAM
-conversation, verifies a TOTP or bypass code, and publishes `EYE_MFA_PASSED=1`.
+conversation, verifies a TOTP or bypass code, and publishes `ESXI_MFA_PASSED=1`.
 
 **Layer 2 — `mfa-profile.sh`**, sourced from `/etc/profile.local`. Fires only when
 that flag is absent. It exists because **OpenSSH never calls `pam_authenticate` for
@@ -119,7 +119,7 @@ Measured on **ESXi 8.0 Update 3, build-24677879**, secure boot off, not domain-j
 
 Also verified by hand: Web UI logins unchanged; a simulated backdoor account refused
 on SSH but admitted to the Web UI; bypass codes consumed correctly (10/10 → 9/10);
-and the regression test that a public-key session never carries `EYE_MFA_PASSED`.
+and the regression test that a public-key session never carries `ESXI_MFA_PASSED`.
 
 Since then, on the same host:
 

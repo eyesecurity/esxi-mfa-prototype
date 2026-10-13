@@ -14,8 +14,8 @@ set -u
 PAM_FILE=/etc/pam.d/system-auth-tally
 PROFILE_LOCAL=/etc/profile.local
 LOCAL_SH=/etc/rc.local.d/local.sh
-CONF_DIR=/etc/eye-mfa
-HELPER=/opt/eyemfa/bin/esximfa
+CONF_DIR=/etc/esxi-mfa
+HELPER=/opt/esximfa/bin/esximfa
 
 PURGE=0
 [ "${1:-}" = "--purge" ] && PURGE=1
@@ -41,9 +41,9 @@ else
 fi
 
 # --- 2. profile layer --------------------------------------------------------
-if grep -q "eye-mfa begin" "$PROFILE_LOCAL" 2>/dev/null; then
+if grep -q "esxi-mfa begin" "$PROFILE_LOCAL" 2>/dev/null; then
 	tmp=/tmp/.mfa.prof.$$
-	sed '/eye-mfa begin/,/eye-mfa end/d' "$PROFILE_LOCAL" > "$tmp"
+	sed '/esxi-mfa begin/,/esxi-mfa end/d' "$PROFILE_LOCAL" > "$tmp"
 	[ -s "$tmp" ] && cat "$tmp" > "$PROFILE_LOCAL" && log "profile: stanza removed"
 	rm -f "$tmp"
 else
@@ -51,9 +51,9 @@ else
 fi
 
 # --- 3. boot hook ------------------------------------------------------------
-if grep -q "eye-mfa begin" "$LOCAL_SH" 2>/dev/null; then
+if grep -q "esxi-mfa begin" "$LOCAL_SH" 2>/dev/null; then
 	tmp=/tmp/.mfa.local.$$
-	sed '/eye-mfa begin/,/eye-mfa end/d' "$LOCAL_SH" > "$tmp"
+	sed '/esxi-mfa begin/,/esxi-mfa end/d' "$LOCAL_SH" > "$tmp"
 	[ -s "$tmp" ] && cat "$tmp" > "$LOCAL_SH" && log "boot hook: removed"
 	rm -f "$tmp"
 else
@@ -86,9 +86,9 @@ else
 	# Both are kept, and they are kept *together* on purpose: the store is sealed
 	# with that key, so discarding one would quietly turn "enrolment secrets kept"
 	# into "everyone re-enrols".
-	log "NOTE: enrolment secrets kept at ${STORE_DIR:-<datastore>/eye-mfa}"
-	log "      seed key kept at ${KEY_FILE:-<osdata>/eye-mfa/seed.key}"
-	log "      config kept at ${CONF_FILE:-<osdata>/eye-mfa/esximfa.conf}"
+	log "NOTE: enrolment secrets kept at ${STORE_DIR:-<datastore>/esxi-mfa}"
+	log "      seed key kept at ${KEY_FILE:-<osdata>/esxi-mfa/seed.key}"
+	log "      config kept at ${CONF_FILE:-<osdata>/esxi-mfa/esximfa.conf}"
 	log "      re-run with --purge to delete all three"
 fi
 
@@ -99,5 +99,5 @@ log ""
 log "MFA removed from the login path. The VIB is still installed —"
 log "removing it needs a reboot (its tardisk stays busy while sshd holds the"
 log "mapping), but with the PAM line gone it is inert:"
-log "    esxcli software vib remove -n eyemfa"
+log "    esxcli software vib remove -n esximfa"
 exit 0

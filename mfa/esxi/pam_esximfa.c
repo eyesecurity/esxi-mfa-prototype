@@ -38,7 +38,7 @@
  * cover. Do not add setcred behaviour here.
  * ---------------------------------------------------------------------------
  *
- * Verification is delegated to /opt/eyemfa/bin/esximfa so the TOTP implementation
+ * Verification is delegated to /opt/esximfa/bin/esximfa so the TOTP implementation
  * lives in one place rather than being written twice. Its exit codes are the
  * contract:
  *      0 accepted   1 rejected   2 not enrolled   3 internal error
@@ -73,8 +73,8 @@
 #include <syslog.h>
 #include <unistd.h>
 
-#define HELPER      "/opt/eyemfa/bin/esximfa"
-#define FLAG_ENV    "EYE_MFA_PASSED=1"
+#define HELPER      "/opt/esximfa/bin/esximfa"
+#define FLAG_ENV    "ESXI_MFA_PASSED=1"
 #define MAX_CODE    64
 #define PROMPT      "Verification code: "
 

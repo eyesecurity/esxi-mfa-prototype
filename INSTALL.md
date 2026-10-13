@@ -110,8 +110,8 @@ lays out the payload tree, and packages both a `.vib` and an offline bundle into
 `mfa/dist/`:
 
 ```
-dist/EyeSecurity_bootbank_eyemfa_0.1.0-0.0.1.vib     the VIB
-dist/eyemfa-offline-bundle-0.1.0-0.0.1.zip           the same thing as a bundle
+dist/ESXiMFA_bootbank_esximfa_0.1.0-0.0.1.vib     the VIB
+dist/esximfa-offline-bundle-0.1.0-0.0.1.zip           the same thing as a bundle
 ```
 
 Set `VENDOR=` to put your own name in the filename and descriptor, and `VERSION=` to
@@ -127,19 +127,19 @@ The payload is exactly six files. `mkvib.py` normalises modes for reproducible
 builds — anything with an execute bit becomes `0755`, everything else `0644`:
 
 ```
-opt/eyemfa/lib/pam_esximfa.so    0755    (compiled from mfa/esxi/pam_esximfa.c)
-opt/eyemfa/bin/esximfa           0755
-opt/eyemfa/bin/install.sh        0755
-opt/eyemfa/bin/mfa-profile.sh    0755
-opt/eyemfa/bin/uninstall.sh      0755
-opt/eyemfa/bin/qrcode_mini.py    0644
+opt/esximfa/lib/pam_esximfa.so    0755    (compiled from mfa/esxi/pam_esximfa.c)
+opt/esximfa/bin/esximfa           0755
+opt/esximfa/bin/install.sh        0755
+opt/esximfa/bin/mfa-profile.sh    0755
+opt/esximfa/bin/uninstall.sh      0755
+opt/esximfa/bin/qrcode_mini.py    0644
 ```
 
 Verify the package before you take it near a host — this re-reads the archive,
 recomputes all three payload checksums and lists what is actually inside:
 
 ```sh
-python3 mkvib.py dissect dist/EyeSecurity_bootbank_eyemfa_0.1.0-0.0.1.vib
+python3 mkvib.py dissect dist/ESXiMFA_bootbank_esximfa_0.1.0-0.0.1.vib
 ```
 
 `python3 mkvib.py selftest` round-trips a synthetic VIB and confirms the build is
@@ -193,7 +193,7 @@ rather use `vibauthor` or the ESXi Packaging Kit.
 ## Step 2 — Copy it to the host
 
 ```sh
-scp mfa/dist/*_eyemfa_*.vib root@<esxi-host>:/tmp/
+scp mfa/dist/*_esximfa_*.vib root@<esxi-host>:/tmp/
 ```
 
 `/tmp` on ESXi is a ramdisk. If the host reboots before you install, copy it again.
@@ -215,11 +215,11 @@ The offline bundle works too, if you prefer to serve it or push it through a
 baseline:
 
 ```sh
-esxcli software vib install -d /tmp/eyemfa-offline-bundle-0.1.0-0.0.1.zip
+esxcli software vib install -d /tmp/esximfa-offline-bundle-0.1.0-0.0.1.zip
 ```
 
 Expect `Message: Operation finished successfully` and
-`VIBs Installed: <vendor>_bootbank_eyemfa_...`. Nothing is enforced yet — you have
+`VIBs Installed: <vendor>_bootbank_esximfa_...`. Nothing is enforced yet — you have
 installed files, not wired anything into the login path.
 
 ---
@@ -227,7 +227,7 @@ installed files, not wired anything into the login path.
 ## Step 4 — Run the installer
 
 ```sh
-/opt/eyemfa/bin/install.sh
+/opt/esximfa/bin/install.sh
 ```
 
 It will, in order:
@@ -281,7 +281,7 @@ datastore:
 
 ```sh
 esximfa keypath
-# /vmfs/volumes/OSDATA-<uuid>/eye-mfa/seed.key      0600, 32 bytes
+# /vmfs/volumes/OSDATA-<uuid>/esxi-mfa/seed.key      0600, 32 bytes
 ```
 
 That placement is what stops a Host Client datastore download, another host on the
@@ -291,10 +291,10 @@ would mint valid codes forever. The flip side is the thing you have to plan for:
 
 ```sh
 # copy it off-host, beside the bypass codes
-ssh -i <key> root@<esxi-host> 'cat $(/opt/eyemfa/bin/esximfa keypath)'
+ssh -i <key> root@<esxi-host> 'cat $(/opt/esximfa/bin/esximfa keypath)'
 
 # the config sits in the same directory and is security policy — take it too
-ssh -i <key> root@<esxi-host> 'cat $(/opt/eyemfa/bin/esximfa confpath)'
+ssh -i <key> root@<esxi-host> 'cat $(/opt/esximfa/bin/esximfa confpath)'
 ```
 
 The key does double duty: it seals the seeds *and* authenticates the store as a
@@ -382,7 +382,7 @@ Add it to `EXEMPT_USERS` in the canonical config — which lives beside the seed
 the only edit:
 
 ```sh
-vi $(esximfa confpath)     # normally /vmfs/volumes/OSDATA-<uuid>/eye-mfa/esximfa.conf
+vi $(esximfa confpath)     # normally /vmfs/volumes/OSDATA-<uuid>/esxi-mfa/esximfa.conf
 ```
 
 ```
@@ -391,7 +391,7 @@ EXEMPT_USERS=vpxuser,dcui,breakglass
 
 ```sh
 esximfa config-check                   # says what will be in force
-/opt/eyemfa/bin/install.sh --boot      # apply to /etc and the PAM line
+/opt/esximfa/bin/install.sh --boot      # apply to /etc and the PAM line
 ```
 
 Account names only (`[A-Za-z0-9_.,-]`) — anything else is rejected and the list
@@ -446,15 +446,15 @@ an attacker-created backdoor account useless), but it applies just as much to a
 colleague you forgot.
 
 Configuration lives beside the seed key — `esximfa confpath` prints the path,
-normally `/vmfs/volumes/OSDATA-<uuid>/eye-mfa/esximfa.conf`. **Edit that copy**, not
-`/etc/eye-mfa/`, which is a ramdisk rebuilt from it at every boot. It is not on the
+normally `/vmfs/volumes/OSDATA-<uuid>/esxi-mfa/esximfa.conf`. **Edit that copy**, not
+`/etc/esxi-mfa/`, which is a ramdisk rebuilt from it at every boot. It is not on the
 datastore on purpose: `EXEMPT_USERS` is policy, and a datastore is writable through
 hostd without a host shell.
 
 ```sh
 vi $(esximfa confpath)
 esximfa config-check                  # do not skip this
-/opt/eyemfa/bin/install.sh --boot     # apply
+/opt/esximfa/bin/install.sh --boot     # apply
 ```
 
 **`config-check` before every apply.** Unknown keys are ignored in silence and
@@ -498,7 +498,7 @@ Two things that will trip you up:
   durable disarm, run the uninstaller instead:
 
 ```sh
-ssh -i <key> root@<esxi-host> '/opt/eyemfa/bin/uninstall.sh'
+ssh -i <key> root@<esxi-host> '/opt/esximfa/bin/uninstall.sh'
 ```
 
 If you are properly locked out, the escalation order is in
@@ -511,8 +511,8 @@ to confirm the host is alive → restore.
 ## Uninstalling
 
 ```sh
-/opt/eyemfa/bin/uninstall.sh            # remove enforcement, keep enrolments
-/opt/eyemfa/bin/uninstall.sh --purge    # also delete the seed store and the key
+/opt/esximfa/bin/uninstall.sh            # remove enforcement, keep enrolments
+/opt/esximfa/bin/uninstall.sh --purge    # also delete the seed store and the key
 ```
 
 Removing the **VIB** needs a reboot with the module absent, and the order matters —

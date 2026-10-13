@@ -51,13 +51,13 @@ import sys
 import textwrap
 import time
 
-STORE_DIRNAME = "eye-mfa"
+STORE_DIRNAME = "esxi-mfa"
 # The runtime copy of the config. Regenerated at every boot from the canonical
 # copy, which lives beside the key on OSDATA — NOT on the datastore. See
 # conf_path() for why that move matters: EXEMPT_USERS and the tuning below are
 # security policy, and a datastore is writable through channels that never
 # involve a host shell.
-CONF_PATH = "/etc/eye-mfa/esximfa.conf"
+CONF_PATH = "/etc/esxi-mfa/esximfa.conf"
 CONF_BASENAME = "esximfa.conf"
 KEY_BASENAME = "seed.key"
 
@@ -149,7 +149,7 @@ def find_store_dir():
     gives each mounted volume a friendly-name symlink beside its UUID directory;
     match those and skip the installer-owned volumes.
     """
-    override = os.environ.get("EYE_MFA_STORE_DIR")
+    override = os.environ.get("ESXI_MFA_STORE_DIR")
     if override:
         return override
     for path in sorted(glob.glob("/vmfs/volumes/*")):
@@ -229,7 +229,7 @@ def conf_path():
     /bootbank fallback can be lost by an ESXi upgrade, which reverts the policy to
     the defaults — including dropping a break-glass account's exemption.
     """
-    override = os.environ.get("EYE_MFA_CONF_FILE")
+    override = os.environ.get("ESXI_MFA_CONF_FILE")
     if override:
         return override
     return os.path.join(find_key_dir(), CONF_BASENAME)
@@ -410,9 +410,9 @@ class Lock:
 
 ENC_VERSION = 1
 STORE_MAC_VERSION = 1
-_KDF_ENC = b"eye-mfa/enc/v1"
-_KDF_MAC = b"eye-mfa/mac/v1"
-_KDF_STORE = b"eye-mfa/store/v1"
+_KDF_ENC = b"esxi-mfa/enc/v1"
+_KDF_MAC = b"esxi-mfa/mac/v1"
+_KDF_STORE = b"esxi-mfa/store/v1"
 
 
 def find_key_dir():
@@ -424,7 +424,7 @@ def find_key_dir():
         find /etc -follow -type f -name '.#*' | sed -e 's,.#\\(.*\\),\\1,g'
 
     and visorfs does not create a marker for a brand-new path — `/etc/profile.local`
-    has `.#profile.local`, a freshly created `/etc/eye-mfa/` has nothing. So a key
+    has `.#profile.local`, a freshly created `/etc/esxi-mfa/` has nothing. So a key
     written there is never in state.tgz and is silently gone at the next reboot,
     taking every sealed seed with it and failing MFA open. Measured on 8.0U3
     build-24677879: key created, auto-backup run, reboot, key absent.
@@ -441,7 +441,7 @@ def find_key_dir():
     alternates bootbanks on upgrade, so a key there can be lost by an ESXi update.
     Enrolment warns when that fallback is in use.
     """
-    override = os.environ.get("EYE_MFA_KEY_DIR")
+    override = os.environ.get("ESXI_MFA_KEY_DIR")
     if override:
         return override
     for path in sorted(glob.glob("/vmfs/volumes/OSDATA-*")):
@@ -450,11 +450,11 @@ def find_key_dir():
     if os.path.isdir("/bootbank"):
         return os.path.join("/bootbank", STORE_DIRNAME)
     raise RuntimeError("no persistent local volume found for the seed key — "
-                       "set EYE_MFA_KEY_DIR to one")
+                       "set ESXI_MFA_KEY_DIR to one")
 
 
 def key_path():
-    override = os.environ.get("EYE_MFA_KEY_FILE")
+    override = os.environ.get("ESXI_MFA_KEY_FILE")
     if override:
         return override
     return os.path.join(find_key_dir(), KEY_BASENAME)
@@ -514,7 +514,7 @@ def create_key():
     # is world-readable.
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:
-        fh.write("# eye-mfa seed encryption key. Do NOT copy this to a datastore —\n")
+        fh.write("# esxi-mfa seed encryption key. Do NOT copy this to a datastore —\n")
         fh.write("# keeping it off the datastore is the entire point.\n")
         fh.write("#\n")
         fh.write("# It lives on a persistent local volume (OSDATA) rather than /etc,\n")
@@ -1021,7 +1021,7 @@ def cmd_keypath(args):
 
     Exists so install.sh and uninstall.sh do not hardcode a location that
     find_key_dir() may resolve differently (OSDATA vs the /bootbank fallback vs an
-    EYE_MFA_KEY_DIR override).
+    ESXI_MFA_KEY_DIR override).
     """
     try:
         print(key_path())
@@ -1400,7 +1400,7 @@ def cmd_confpath(args):
 
     install.sh asks rather than hardcoding, exactly as it does for the key: the
     location follows find_key_dir(), so it lands on OSDATA or the /bootbank
-    fallback, and EYE_MFA_CONF_FILE overrides both.
+    fallback, and ESXI_MFA_CONF_FILE overrides both.
     """
     try:
         print(conf_path())

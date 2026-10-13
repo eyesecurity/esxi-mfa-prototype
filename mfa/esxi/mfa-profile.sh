@@ -8,7 +8,7 @@
 # /etc/ssh/keys-root/authorized_keys would otherwise walk straight past MFA — and
 # planting a key is a standard ESXi persistence step.
 #
-# It fires only when EYE_MFA_PASSED is absent, so a password login that already
+# It fires only when ESXI_MFA_PASSED is absent, so a password login that already
 # satisfied layer 1 is not asked twice.
 #
 # KNOWN AND ACCEPTED GAP: this only runs for interactive *login* shells.
@@ -21,24 +21,24 @@
 # Already satisfied by the PAM layer? Then stay silent.
 # The flag is only ever published by pam_esximfa.so's pam_sm_authenticate; nothing
 # sets it for pubkey logins (see the invariant in pam_esximfa.c).
-if [ "${EYE_MFA_PASSED:-}" = "1" ]; then
+if [ "${ESXI_MFA_PASSED:-}" = "1" ]; then
 	return 0 2>/dev/null || true
 else
 
-_eye_mfa_check() {
-	_eye_helper=/opt/eyemfa/bin/esximfa
-	_eye_conf=/etc/eye-mfa/esximfa.conf
+_esximfa_check() {
+	_esximfa_helper=/opt/esximfa/bin/esximfa
+	_esximfa_conf=/etc/esxi-mfa/esximfa.conf
 	# $USER is set in an ESXi login shell — measured on 8.0U3 build-24677879 for a
 	# non-root account too (both set to the account name, $0=-sh). LOGNAME is
 	# the fallback because ESXi has NO id(1): not at /bin/id and not a busybox
 	# applet, so the `/bin/id -un` this used to call was dead code, and every
 	# session without $USER silently resolved to root.
-	_eye_user="${USER:-${LOGNAME:-}}"
-	if [ -z "$_eye_user" ]; then
+	_esximfa_user="${USER:-${LOGNAME:-}}"
+	if [ -z "$_esximfa_user" ]; then
 		# Cannot tell who this is. Assume root as before rather than deny — the
 		# console reaches this same path and a lockout is the worse failure — but
 		# do not do it quietly.
-		_eye_user=root
+		_esximfa_user=root
 		echo "WARNING: MFA cannot identify this session; assuming root" >&2
 		logger -t esximfa -p auth.crit "profile layer: no USER/LOGNAME, assuming root" 2>/dev/null
 	fi
@@ -55,9 +55,9 @@ _eye_mfa_check() {
 
 	# Helper missing or unusable: fail OPEN and say so loudly. The console and
 	# DCUI reach this same code path, so a broken install must not lock the host.
-	if [ ! -x "$_eye_helper" ]; then
-		echo "WARNING: MFA helper missing ($_eye_helper) — second factor NOT enforced" >&2
-		logger -t esximfa -p auth.crit "profile layer: helper missing, failing open user=$_eye_user" 2>/dev/null
+	if [ ! -x "$_esximfa_helper" ]; then
+		echo "WARNING: MFA helper missing ($_esximfa_helper) — second factor NOT enforced" >&2
+		logger -t esximfa -p auth.crit "profile layer: helper missing, failing open user=$_esximfa_user" 2>/dev/null
 		return 0
 	fi
 
@@ -77,20 +77,20 @@ _eye_mfa_check() {
 	# the snapshot layer 1 was built from. An edit that has not been applied yet
 	# changes neither.
 	#
-	# NOT overridable by an environment variable, and neither is $_eye_helper: this
+	# NOT overridable by an environment variable, and neither is $_esximfa_helper: this
 	# runs inside the user's own shell, so an override would let them nominate
 	# their own exempt list.
-	_eye_exempt=$(sed -n 's/^EXEMPT_USERS=//p' "$_eye_conf" 2>/dev/null \
+	_esximfa_exempt=$(sed -n 's/^EXEMPT_USERS=//p' "$_esximfa_conf" 2>/dev/null \
 	              | sed 's/"//g' | sed -n '1p')
 	# Same charset gate as install.sh's patch_pam, and the same default when it
 	# fails. vpxuser and dcui are in the default because gating them breaks vCenter
 	# management and the DCUI respectively.
-	case "$_eye_exempt" in
-	"" | *[!A-Za-z0-9_.,-]*) _eye_exempt="vpxuser,dcui" ;;
+	case "$_esximfa_exempt" in
+	"" | *[!A-Za-z0-9_.,-]*) _esximfa_exempt="vpxuser,dcui" ;;
 	esac
-	for _eye_x in $(echo "$_eye_exempt" | sed 's/,/ /g'); do
-		if [ "$_eye_user" = "$_eye_x" ]; then
-			logger -t esximfa -p auth.info "profile layer: exempt user=$_eye_user" 2>/dev/null
+	for _esximfa_x in $(echo "$_esximfa_exempt" | sed 's/,/ /g'); do
+		if [ "$_esximfa_user" = "$_esximfa_x" ]; then
+			logger -t esximfa -p auth.info "profile layer: exempt user=$_esximfa_user" 2>/dev/null
 			return 0
 		fi
 	done
@@ -98,14 +98,14 @@ _eye_mfa_check() {
 	# Unenrolled account: rc=2. Refuse it — this is what makes an
 	# attacker-created backdoor account useless even over a planted key.
 	# `probe`, not `verify`: a junk verify would count against the TOTP throttle.
-	"$_eye_helper" probe "$_eye_user" >/dev/null 2>&1
-	_eye_rc_probe=$?
-	if [ $_eye_rc_probe -eq 2 ]; then
+	"$_esximfa_helper" probe "$_esximfa_user" >/dev/null 2>&1
+	_esximfa_rc_probe=$?
+	if [ $_esximfa_rc_probe -eq 2 ]; then
 		echo
 		echo "  This account is not enrolled for MFA and cannot open a shell."
-		echo "  Enrol it from an already-authorised session:  esximfa enroll $_eye_user"
+		echo "  Enrol it from an already-authorised session:  esximfa enroll $_esximfa_user"
 		echo
-		logger -t esximfa -p auth.crit "profile layer: DENY unenrolled user=$_eye_user" 2>/dev/null
+		logger -t esximfa -p auth.crit "profile layer: DENY unenrolled user=$_esximfa_user" 2>/dev/null
 		return 1
 	fi
 
@@ -114,63 +114,63 @@ _eye_mfa_check() {
 	# This is the one condition that fails CLOSED rather than open, because the
 	# store is writable off-host (Host Client datastore browser, /folder) and
 	# failing open would hand over exactly what a forgery was for.
-	if [ $_eye_rc_probe -eq 4 ]; then
+	if [ $_esximfa_rc_probe -eq 4 ]; then
 		echo
 		echo "  The MFA enrolment store is not authenticated and cannot be trusted."
 		echo "  Refusing this login. Diagnose with:  esximfa status"
 		echo
-		logger -t esximfa -p auth.crit "profile layer: DENY store not authenticated user=$_eye_user" 2>/dev/null
+		logger -t esximfa -p auth.crit "profile layer: DENY store not authenticated user=$_esximfa_user" 2>/dev/null
 		return 1
 	fi
 
-	_eye_n=0
-	while [ $_eye_n -lt 3 ]; do
-		_eye_n=$((_eye_n + 1))
+	_esximfa_n=0
+	while [ $_esximfa_n -lt 3 ]; do
+		_esximfa_n=$((_esximfa_n + 1))
 		printf "Verification code: " >&2
 		# Echo off while the code is typed. busybox ash has no `read -s`.
 		stty -echo 2>/dev/null
-		read -r _eye_code
-		_eye_rc_read=$?
+		read -r _esximfa_code
+		_esximfa_rc_read=$?
 		stty echo 2>/dev/null
 		echo >&2
 
-		if [ $_eye_rc_read -ne 0 ]; then
+		if [ $_esximfa_rc_read -ne 0 ]; then
 			return 1
 		fi
 
-		"$_eye_helper" verify "$_eye_user" "$_eye_code" >/dev/null 2>&1
-		_eye_rc=$?
-		_eye_code=
+		"$_esximfa_helper" verify "$_esximfa_user" "$_esximfa_code" >/dev/null 2>&1
+		_esximfa_rc=$?
+		_esximfa_code=
 
-		case $_eye_rc in
+		case $_esximfa_rc in
 		0)
-			logger -t esximfa -p auth.info "profile layer: OK user=$_eye_user" 2>/dev/null
+			logger -t esximfa -p auth.info "profile layer: OK user=$_esximfa_user" 2>/dev/null
 			return 0
 			;;
 		3)
 			echo "WARNING: MFA verification error — second factor NOT enforced" >&2
-			logger -t esximfa -p auth.crit "profile layer: helper error, failing open user=$_eye_user" 2>/dev/null
+			logger -t esximfa -p auth.crit "profile layer: helper error, failing open user=$_esximfa_user" 2>/dev/null
 			return 0
 			;;
 		4)
 			# Store not authenticated. Deny immediately rather than retrying: no
 			# number of correct codes can make an untrusted store trustworthy.
 			echo "The MFA enrolment store is not authenticated — refusing this login." >&2
-			logger -t esximfa -p auth.crit "profile layer: DENY store not authenticated user=$_eye_user" 2>/dev/null
+			logger -t esximfa -p auth.crit "profile layer: DENY store not authenticated user=$_esximfa_user" 2>/dev/null
 			return 1
 			;;
 		*)
 			echo "Invalid code." >&2
-			logger -t esximfa -p auth.warning "profile layer: bad code user=$_eye_user attempt=$_eye_n" 2>/dev/null
+			logger -t esximfa -p auth.warning "profile layer: bad code user=$_esximfa_user attempt=$_esximfa_n" 2>/dev/null
 			;;
 		esac
 	done
 
-	logger -t esximfa -p auth.crit "profile layer: DENY user=$_eye_user (3 bad codes)" 2>/dev/null
+	logger -t esximfa -p auth.crit "profile layer: DENY user=$_esximfa_user (3 bad codes)" 2>/dev/null
 	return 1
 }
 
-if ! _eye_mfa_check; then
+if ! _esximfa_check; then
 	echo "MFA failed — closing session." >&2
 	# This is a login shell, so exiting ends the session. `exit` is correct here
 	# even though the file is sourced: we want the shell gone.
@@ -178,8 +178,8 @@ if ! _eye_mfa_check; then
 	exit 1
 fi
 
-unset -f _eye_mfa_check 2>/dev/null
-unset _eye_helper _eye_conf _eye_exempt _eye_user _eye_code _eye_n _eye_rc \
-      _eye_rc_read _eye_rc_probe _eye_x 2>/dev/null
+unset -f _esximfa_check 2>/dev/null
+unset _esximfa_helper _esximfa_conf _esximfa_exempt _esximfa_user _esximfa_code _esximfa_n _esximfa_rc \
+      _esximfa_rc_read _esximfa_rc_probe _esximfa_x 2>/dev/null
 
 fi

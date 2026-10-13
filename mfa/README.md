@@ -37,7 +37,7 @@ Everything ESXi does that will surprise you: [`../GOTCHAS.md`](../GOTCHAS.md).
 
 Layer 2 exists because OpenSSH never calls `pam_authenticate` for `publickey`, so
 layer 1 is not invoked at all for key-based logins — and planting a key is a
-standard ESXi persistence step. Layer 2 fires only when `EYE_MFA_PASSED` is absent,
+standard ESXi persistence step. Layer 2 fires only when `ESXI_MFA_PASSED` is absent,
 so a password login is never asked twice.
 
 ## Seeds are sealed at rest
@@ -49,7 +49,7 @@ encrypted. A plaintext seed taken that way is a permanent MFA bypass, so seeds a
 sealed with a key held off the datastore, on OSDATA:
 
 ```sh
-esximfa keypath        # /vmfs/volumes/OSDATA-<uuid>/eye-mfa/seed.key, 0600
+esximfa keypath        # /vmfs/volumes/OSDATA-<uuid>/esxi-mfa/seed.key, 0600
 ```
 
 OSDATA because it is persistent, local, and **not** published by hostd as a
@@ -101,11 +101,11 @@ tests/                  seed sealing, store authentication, layer-2 exemption,
 ```sh
 # on your build machine
 ./build-vib.sh
-scp dist/*_eyemfa_*.vib root@<esxi>:/tmp/
+scp dist/*_esximfa_*.vib root@<esxi>:/tmp/
 
 # on the ESXi host
 esxcli software vib install -v /tmp/<file>.vib
-/opt/eyemfa/bin/install.sh
+/opt/esximfa/bin/install.sh
 ```
 
 The installer enrols `root`, shows a scannable QR plus 10 single-use bypass codes,
@@ -151,7 +151,7 @@ version, different content":
 ```sh
 # build machine
 VERSION=0.2.0 ./build-vib.sh
-scp dist/*_eyemfa_0.2.0-0.0.1.vib root@<esxi>:/tmp/
+scp dist/*_esximfa_0.2.0-0.0.1.vib root@<esxi>:/tmp/
 ```
 
 Then, on the host — `vib install` also only succeeds when nothing has the module
@@ -160,7 +160,7 @@ mapped, so drop the PAM line first:
 ```sh
 sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally   # release the mapping
 esxcli software vib install -v /tmp/<file>.vib
-/opt/eyemfa/bin/install.sh --boot                      # re-wire
+/opt/esximfa/bin/install.sh --boot                      # re-wire
 ```
 
 If it still reports `Device or resource busy`, a process has the module mapped and
