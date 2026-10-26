@@ -3,6 +3,7 @@
 #
 #   install.sh                enrol, prove it works, then enforce
 #   install.sh --boot         re-apply config only (called from rc.local.d)
+#   install.sh --sshd         re-add the sshd gate only (called from mfa-profile.sh)
 #   install.sh --enforce      skip the interactive proof (unattended; risky)
 #   install.sh --mode=optional|requisite
 #
@@ -59,6 +60,7 @@ BOOT=0
 ENFORCE_NOPROOF=0
 MODE=requisite
 ALLOW_UNSYNCED=0
+SSHD_ONLY=0
 
 for arg in "$@"; do
 	case "$arg" in
@@ -67,6 +69,8 @@ for arg in "$@"; do
 	--mode=optional) MODE=optional ;;
 	--mode=requisite|--mode=enforce) MODE=requisite ;;
 	--allow-unsynced) ALLOW_UNSYNCED=1 ;;
+	# Logs like --boot: syslog, and the terminal when there is one.
+	--sshd) SSHD_ONLY=1; BOOT=1 ;;
 	*) echo "unknown option: $arg" >&2; exit 2 ;;
 	esac
 done
@@ -410,6 +414,16 @@ install_boot_hook() {
 	chmod +x "$LOCAL_SH"
 	log "boot hook: added to $LOCAL_SH"
 }
+
+# --- sshd gate only -----------------------------------------------------------
+
+# For when ESXi has rebuilt sshd_config and dropped the gate. Deliberately not
+# --boot: that also re-reads the config, and would put an EXEMPT_USERS edit the
+# operator has not applied yet into force as a side effect of running esxcli.
+if [ "$SSHD_ONLY" = "1" ]; then
+	patch_sshd
+	exit 0
+fi
 
 # --- boot-time path ----------------------------------------------------------
 
