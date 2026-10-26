@@ -3,6 +3,7 @@
 #
 #   install.sh                enrol, prove it works, then enforce
 #   install.sh --boot         re-apply config only (called from rc.local.d)
+#   install.sh --sshd         re-add the sshd gate only (called from mfa-profile.sh)
 #   install.sh --enforce      skip the interactive proof (unattended; risky)
 #   install.sh --mode=optional|requisite
 #
@@ -24,6 +25,9 @@ HELPER=/opt/esximfa/bin/esximfa
 PROFILE_SH=/opt/esximfa/bin/mfa-profile.sh
 PAM_FILE=/etc/pam.d/system-auth-tally
 PROFILE_LOCAL=/etc/profile.local
+GATE_SH=/opt/esximfa/bin/mfa-gate.sh
+SSHD_CONFIG=/etc/ssh/sshd_config
+SSHD=/usr/lib/vmware/openssh/bin/sshd
 LOCAL_SH=/etc/rc.local.d/local.sh
 CONF_DIR=/etc/esxi-mfa
 # The runtime copy. The canonical config lives beside the seed key on a persistent
@@ -56,6 +60,7 @@ BOOT=0
 ENFORCE_NOPROOF=0
 MODE=requisite
 ALLOW_UNSYNCED=0
+SSHD_ONLY=0
 
 for arg in "$@"; do
 	case "$arg" in
@@ -64,6 +69,8 @@ for arg in "$@"; do
 	--mode=optional) MODE=optional ;;
 	--mode=requisite|--mode=enforce) MODE=requisite ;;
 	--allow-unsynced) ALLOW_UNSYNCED=1 ;;
+	# Logs like --boot: syslog, and the terminal when there is one.
+	--sshd) SSHD_ONLY=1; BOOT=1 ;;
 	*) echo "unknown option: $arg" >&2; exit 2 ;;
 	esac
 done
@@ -329,6 +336,61 @@ patch_profile() {
 	log "profile: layer 2 stanza added to $PROFILE_LOCAL"
 }
 
+# --- sshd gate ---------------------------------------------------------------
+
+# Run layer 2 as sshd's ForceCommand, so the code is asked before any shell exists
+# (see mfa-gate.sh for why profile.local alone is not enough on SSH).
+#
+# The config store owns sshd_config and has no key for ForceCommand, so the line
+# is written into the file directly and re-applied by --boot, after the store has
+# regenerated it. sshd runs per connection from inetd: the next login reads it.
+#
+# The line does not call the gate bare. If the VIB is removed while the line is
+# still there, a bare path would fail every SSH login on the host; this falls back
+# to what sshd does without a ForceCommand. Not a weakness — removing the VIB
+# already takes root.
+patch_sshd() {
+	if [ ! -f "$SSHD_CONFIG" ] || [ ! -x "$SSHD" ]; then
+		log "WARNING: $SSHD_CONFIG or $SSHD missing — sshd gate not wired;"
+		log "         layer 2 is left to profile.local alone"
+		return 0
+	fi
+	if grep -q "esxi-mfa begin" "$SSHD_CONFIG" 2>/dev/null; then
+		[ "$BOOT" = "1" ] || log "sshd: gate already present"
+		return 0
+	fi
+	# sshd honours only the first ForceCommand. Someone else's would win, or ours
+	# would replace theirs — neither is ours to decide.
+	if grep -qi '^[[:space:]]*forcecommand' "$SSHD_CONFIG"; then
+		log "WARNING: $SSHD_CONFIG already has a ForceCommand — sshd gate not wired;"
+		log "         layer 2 is left to profile.local alone"
+		return 0
+	fi
+	tmp=/tmp/.mfa.sshd.$$
+	# Before the first Match block, if any: appended after one, the line would
+	# apply only to that block's matches.
+	awk -v b="$MARK_BEGIN" -v e="$MARK_END" -v g="$GATE_SH" '
+	  function gate() {
+	     print b
+	     print "forcecommand [ -x " g " ] && exec " g "; [ -n \"$SSH_ORIGINAL_COMMAND\" ] && exec \"$SHELL\" -c \"$SSH_ORIGINAL_COMMAND\"; exec \"$SHELL\" -l"
+	     print e
+	     done = 1
+	  }
+	  tolower($1) == "match" && !done { gate() }
+	  { print }
+	  END { if (!done) gate() }
+	' "$SSHD_CONFIG" > "$tmp" || { rm -f "$tmp"; log "WARNING: cannot patch $SSHD_CONFIG"; return 0; }
+	# A config sshd rejects locks out every SSH login. Prove it parses first.
+	if ! "$SSHD" -t -f "$tmp" >/dev/null 2>&1; then
+		rm -f "$tmp"
+		log "WARNING: patched $SSHD_CONFIG fails 'sshd -t' — left unchanged"
+		return 0
+	fi
+	cat "$tmp" > "$SSHD_CONFIG" || { rm -f "$tmp"; log "WARNING: cannot write $SSHD_CONFIG"; return 0; }
+	rm -f "$tmp"
+	log "sshd: gate added to $SSHD_CONFIG"
+}
+
 install_boot_hook() {
 	[ -f "$LOCAL_SH" ] || die "$LOCAL_SH missing"
 	if grep -q "esxi-mfa begin" "$LOCAL_SH" 2>/dev/null; then
@@ -353,6 +415,16 @@ install_boot_hook() {
 	log "boot hook: added to $LOCAL_SH"
 }
 
+# --- sshd gate only -----------------------------------------------------------
+
+# For when ESXi has rebuilt sshd_config and dropped the gate. Deliberately not
+# --boot: that also re-reads the config, and would put an EXEMPT_USERS edit the
+# operator has not applied yet into force as a side effect of running esxcli.
+if [ "$SSHD_ONLY" = "1" ]; then
+	patch_sshd
+	exit 0
+fi
+
 # --- boot-time path ----------------------------------------------------------
 
 if [ "$BOOT" = "1" ]; then
@@ -362,6 +434,7 @@ if [ "$BOOT" = "1" ]; then
 	check_store_tag
 	patch_pam
 	patch_profile
+	patch_sshd
 	exit 0
 fi
 
@@ -416,6 +489,7 @@ fi
 
 patch_pam
 patch_profile
+patch_sshd
 install_boot_hook
 
 # Persists the PAM line, the profile stanza and the boot hook. It does NOT carry the
@@ -435,7 +509,8 @@ echo "  cannot restore it. Copy it off-host now:"
 echo "      $HELPER keypath | xargs cat        # store in the password manager"
 echo
 echo "  Layer 1 (PAM)     : password / keyboard-interactive SSH, console"
-echo "  Layer 2 (profile) : interactive login shells, incl. public-key logins"
+echo "  Layer 2 (sshd)    : any SSH session with a terminal, incl. public-key"
+echo "  Layer 2 (profile) : interactive login shells (console; SSH fallback)"
 echo
 echo "  Exempt (as written to $PAM_FILE): $(effective_exempt)"
 echo "  Both layers read that list from the config, so exempting an account is"
@@ -448,7 +523,8 @@ echo "  Web UI / vSphere API is NOT second-factored (no prompt channel exists,"
 echo "  and hostd cannot load the module). Those logins are allowed on password"
 echo "  alone, including for accounts that are not enrolled."
 echo
-echo "  Known gap: pubkey 'ssh host \"cmd\"', scp and sftp are NOT covered."
+echo "  Known gap: pubkey 'ssh host \"cmd\"' without a terminal, scp and sftp"
+echo "  are NOT covered."
 echo
 echo "  Verify now, from a SECOND session, before closing this one:"
 echo "      ssh root@<host>            # expect a Verification code: prompt"

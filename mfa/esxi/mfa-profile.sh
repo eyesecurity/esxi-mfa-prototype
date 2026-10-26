@@ -16,14 +16,64 @@
 # would mean denying pubkey outright at the account phase.
 #
 # Sourced, not executed — so it must not `exit` on the success path, and it must
-# leave no stray variables or functions behind in the user's shell.
+# leave no stray variables or functions behind in the user's shell, except the two
+# below that exist to stay there.
+
+# Put the sshd gate back when it is gone. It lives in /etc/ssh/sshd_config, which
+# the config store rebuilds on any `esxcli system ssh server config set` —
+# dropping the gate until the next boot, and leaving public-key shells guarded
+# only by this file, which a well-timed Ctrl+C skips. ESXi's ash has no
+# PROMPT_COMMAND, no DEBUG trap and does not expand PS1, so there is no hook after
+# every command. Next best: check at login, and wrap esxcli, the command that
+# rebuilds the file. The shell is root (see the note on the exempt list below),
+# so it can re-add the gate itself; it warns only if that fails.
+# Interactive shells only — mfa-gate.sh sources this too, and scripts do not need
+# it. Placed above the ESXI_MFA_PASSED test, because a gated login sets that flag.
+case $- in
+*i*)
+	if [ -x /opt/esximfa/bin/mfa-gate.sh ]; then
+		_esximfa_gate_check() {
+			grep -q "esxi-mfa begin" /etc/ssh/sshd_config 2>/dev/null && return 0
+			# --sshd, not --boot: re-adds the gate and touches nothing else.
+			/opt/esximfa/bin/install.sh --sshd >/dev/null 2>&1
+			if grep -q "esxi-mfa begin" /etc/ssh/sshd_config 2>/dev/null; then
+				echo "NOTE: ESXi rebuilt /etc/ssh/sshd_config; the MFA gate was re-added." >&2
+				return 0
+			fi
+			echo "WARNING: the MFA gate is missing from /etc/ssh/sshd_config, and could not be" >&2
+			echo "         re-added. Public-key SSH shells now rely on the profile prompt alone." >&2
+			echo "         See why:  /opt/esximfa/bin/install.sh --sshd" >&2
+			logger -t esximfa -p auth.warning "sshd gate missing from sshd_config, re-add failed" 2>/dev/null
+			return 0
+		}
+		esxcli() {
+			local _esximfa_rc
+			/bin/esxcli "$@"
+			_esximfa_rc=$?
+			_esximfa_gate_check
+			return $_esximfa_rc
+		}
+	fi
+	;;
+esac
 
 # Already satisfied by the PAM layer? Then stay silent.
 # The flag is only ever published by pam_esximfa.so's pam_sm_authenticate; nothing
 # sets it for pubkey logins (see the invariant in pam_esximfa.c).
+#
+# The gate check runs only once a code has been accepted, here and at the bottom.
+# Before that, the warning would tell an unauthenticated key holder that the
+# Ctrl+C window is open.
 if [ "${ESXI_MFA_PASSED:-}" = "1" ]; then
+	type _esximfa_gate_check >/dev/null 2>&1 && _esximfa_gate_check
 	return 0 2>/dev/null || true
 else
+
+# Ctrl+C at the prompt must end the session, not skip the check. With no trap, an
+# interactive ash that takes SIGINT while sourcing a startup file abandons the
+# file and drops straight to the prompt — a shell with no code asked for at all.
+# Set first, before anything that could be interrupted; cleared at the bottom.
+trap 'stty echo 2>/dev/null; echo >&2; echo "MFA interrupted — closing session." >&2; exit 1' INT QUIT TSTP
 
 _esximfa_check() {
 	_esximfa_helper=/opt/esximfa/bin/esximfa
@@ -47,10 +97,14 @@ _esximfa_check() {
 	# Do NOT fail closed — a shell with no tty is the accepted gap, and denying it
 	# would break every automated path without actually adding security (the
 	# attacker simply uses `ssh host 'cmd'`, which never sources this file).
-	case $- in
-	*i*) ;;
-	*) return 0 ;;
-	esac
+	# mfa-gate.sh sources this from a non-interactive shell on purpose, with a
+	# terminal; only the tty test applies there.
+	if [ "${_esximfa_gate:-}" != "1" ]; then
+		case $- in
+		*i*) ;;
+		*) return 0 ;;
+		esac
+	fi
 	[ -t 0 ] || return 0
 
 	# Helper missing or unusable: fail OPEN and say so loudly. The console and
@@ -178,6 +232,8 @@ if ! _esximfa_check; then
 	exit 1
 fi
 
+trap - INT QUIT TSTP
+type _esximfa_gate_check >/dev/null 2>&1 && _esximfa_gate_check
 unset -f _esximfa_check 2>/dev/null
 unset _esximfa_helper _esximfa_conf _esximfa_exempt _esximfa_user _esximfa_code _esximfa_n _esximfa_rc \
       _esximfa_rc_read _esximfa_rc_probe _esximfa_x 2>/dev/null

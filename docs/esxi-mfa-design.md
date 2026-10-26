@@ -43,8 +43,8 @@ Hence two layers.
   login attempt ─────┤                                      prompts, sets ESXI_MFA_PASSED
                      └─ publickey ──────────────────────→ (auth stack skipped)
                                                               │
-                                       interactive login shell ↓
-                                                          LAYER 2  profile prompt
+                                    session with a terminal   ↓
+                                                          LAYER 2  sshd ForceCommand
                                                           fires only if flag absent
 ```
 
@@ -53,9 +53,34 @@ Hence two layers.
 Prompts `Verification code:` through the PAM conversation, verifies TOTP or a bypass
 code, and on success calls `pam_putenv("ESXI_MFA_PASSED=1")`.
 
-**Layer 2 — profile prompt**, invoked from `/etc/profile.local`. Fires only when
-`ESXI_MFA_PASSED` is absent, so a password login that already satisfied Layer 1 is
-not asked twice. This is what closes the public-key hole for interactive sessions.
+**Layer 2 — `mfa-gate.sh`**, sshd's `ForceCommand`, with `mfa-profile.sh` from
+`/etc/profile.local` behind it. Fires only when `ESXI_MFA_PASSED` is absent, so a
+password login that already satisfied Layer 1 is not asked twice. This is what
+closes the public-key hole for sessions with a terminal.
+
+### Layer 2 must run before the shell, not inside it
+
+Layer 2 was first only a profile hook, and a Ctrl+C at its prompt opened a root
+shell. An interactive ash that takes SIGINT while it sources a startup file
+abandons the file and goes to its prompt. A trap in the hook closes that at the
+prompt, but not before the trap is set. ESXi's `/etc/profile` runs `ps`,
+`esxcfg-advcfg` and `vsish` before it reaches `profile.local`. Measured on 8.0U3
+with the trap in place: one Ctrl+C sent 0–50 ms after the first output gave a
+shell, every time. Later ones reached the prompt and closed the session.
+
+So on SSH the check runs as the `ForceCommand`, in a non-interactive `sh -c`,
+before the user's shell exists. A SIGINT there ends the process and the session;
+there is no prompt to fall back to. Measured: no Ctrl+C timing from 0 to 500 ms
+gave a shell. After a code verifies, the gate sets `ESXI_MFA_PASSED` and starts the
+login shell, or runs the requested command. It also prompts on `ssh -t host
+'cmd'`, which reads no profile and so was never asked for a code before.
+
+The config store owns `sshd_config` and refuses a `forcecommand` key, so the line
+is written into the file and `install.sh --boot` writes it back after every boot.
+Any `esxcli system ssh server config set` removes it until then. The line falls
+back to sshd's own behaviour if `mfa-gate.sh` is missing, so a removed VIB cannot
+make every SSH login fail. The profile hook stays: it is the only Layer 2 on the
+console, and the fallback on SSH while the gate is missing.
 
 ### The gating flag must come from `pam_putenv`, not `pam_env`
 
@@ -88,8 +113,9 @@ Web UI or as root by password, drop a payload by scp/sftp, and execute it to enc
 | --- | --- | --- |
 | Log in as root, stolen password, SSH | **yes** | Layer 1 prompt |
 | Log in as root, stolen password, Web UI | **no — allowed by policy** | The Web UI grants no shell and cannot render a prompt; denying it was judged too disruptive. See [Web UI](#the-web-ui-is-deliberately-not-second-factored) |
-| Log in with a planted SSH key, interactive | **yes** | Layer 2 profile prompt |
-| Log in with a planted SSH key, `ssh host 'cmd'` | **no — accepted gap** | no login shell, so no profile; documented and accepted |
+| Log in with a planted SSH key, interactive | **yes** | Layer 2 sshd gate |
+| Log in with a planted SSH key, `ssh -t host 'cmd'` | **yes** | Layer 2 sshd gate — it prompts whenever there is a terminal |
+| Log in with a planted SSH key, `ssh host 'cmd'` | **no — accepted gap** | no terminal to prompt on; documented and accepted |
 | Add a backdoor account | **partly** | unenrolled accounts are denied on SSH and console; **not** on the Web UI |
 | Log in with a backdoor account | **SSH/console yes, Web UI no** | the module never runs in hostd, so it cannot refuse there |
 | scp/sftp the payload (password auth) | **yes** | Layer 1 |
@@ -141,6 +167,7 @@ itself needs only stdlib (`hmac`, `hashlib`, `base64`, `struct`).
 /etc/esxi-mfa/esximfa.conf              runtime config copy, rebuilt at boot
 /etc/pam.d/system-auth-tally           PAM line, re-applied at boot
 /etc/profile.local                     Layer 2 stanza, re-applied at boot
+/etc/ssh/sshd_config                   Layer 2 ForceCommand, re-applied at boot
 ```
 
 Bypass codes are stored as PBKDF2 hashes and consumed atomically; **used-code state
@@ -656,6 +683,17 @@ domain-joined, and the safety gate should cover more than `root`.
 - `root` is a shared account, so its seed is shared by everyone who uses it.
 - Under secure boot, Layer 2 does not run at all (`profile.local` is skipped) and the
   boot re-apply does not happen.
+- `esxcli system ssh server config set` rewrites `sshd_config` and drops the gate
+  until the next boot or `install.sh --boot`. Until then only the profile hook
+  guards public-key shells, and a timed Ctrl+C skips it. `mfa-profile.sh`
+  re-adds the gate (`install.sh --sshd`) in login shells after a code is
+  accepted and after every `esxcli`, and warns, with a syslog entry, if it
+  cannot. `--sshd` touches only the gate: `--boot` would also put an unapplied
+  `EXEMPT_USERS` edit into force. It cannot check after every command: ESXi's
+  ash has no `PROMPT_COMMAND`, no `DEBUG` trap, and does not expand `PS1`
+  (measured on 8.0U3). Nothing is shown before the code, so it cannot tell an
+  attacker that the window is open. A change made outside a shell (Host Client,
+  vCenter) stays until the next login, `esxcli`, or boot.
 - The Web UI / vSphere API is password-only, including for unenrolled accounts.
 - **Unenrolled domain (AD) users are denied on SSH and the console** while still
   being admitted to the Web UI — see the section above. Open, untested, unfixed.

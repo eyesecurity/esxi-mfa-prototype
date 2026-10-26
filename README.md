@@ -41,7 +41,8 @@ step, and it is the one a second factor removes.
 ## How it works
 
 ESXi's login machinery has exactly one writable hook point that every login passes
-through, plus a shell-profile hook. Both are needed.
+through. Public-key logins skip it, so a second layer runs before their shell
+starts. Both are needed.
 
 ```
                      ┌─ password / keyboard-interactive ─→ LAYER 1  pam_esximfa.so
@@ -49,8 +50,8 @@ through, plus a shell-profile hook. Both are needed.
                      │                                       session as verified
                      └─ publickey ──────────────────────→ (auth stack never runs)
                                                               │
-                                       interactive login shell ↓
-                                                          LAYER 2  profile prompt
+                                    session with a terminal   ↓
+                                                          LAYER 2  sshd ForceCommand
                                                           fires only if unmarked
 ```
 
@@ -58,11 +59,16 @@ through, plus a shell-profile hook. Both are needed.
 `/etc/pam.d/system-auth-tally`. Prompts `Verification code:` through the PAM
 conversation, verifies a TOTP or bypass code, and publishes `ESXI_MFA_PASSED=1`.
 
-**Layer 2 — `mfa-profile.sh`**, sourced from `/etc/profile.local`. Fires only when
-that flag is absent. It exists because **OpenSSH never calls `pam_authenticate` for
+**Layer 2 — `mfa-gate.sh` and `mfa-profile.sh`.** Fires only when that flag is
+absent. It exists because **OpenSSH never calls `pam_authenticate` for
 `publickey`**, so layer 1 is not invoked at all for key-based logins — and planting
 a key in `/etc/ssh/keys-root/authorized_keys` is a standard ESXi persistence step.
 MFA that only covered passwords would be defeated by a single file append.
+
+On SSH, `mfa-gate.sh` runs as sshd's `ForceCommand`, before the user's shell
+starts. A Ctrl+C there ends the session. `mfa-profile.sh`, sourced from
+`/etc/profile.local`, is the fallback: a login shell can skip it with a Ctrl+C
+sent before its trap is set (measured: within about 50 ms of the first output).
 
 TOTP seeds are **sealed at rest** with a key held off the datastore (on OSDATA, or
 `/bootbank` on a host that has none), because a datastore is readable by the Host
@@ -86,8 +92,8 @@ list, so exempting an account is a single edit.
 | --- | --- |
 | Password SSH (and keyboard-interactive) | **yes** — layer 1 |
 | Physical console / DCUI | **yes** — layer 1 |
-| Public-key SSH, interactive shell | **yes** — layer 2 |
-| Public-key `ssh host 'cmd'`, `scp`, `sftp` | **no** — accepted gap, and your emergency channel |
+| Public-key SSH with a terminal: a shell, or `ssh -t host 'cmd'` | **yes** — layer 2 |
+| Public-key `ssh host 'cmd'` without a terminal, `scp`, `sftp` | **no** — accepted gap, and your emergency channel |
 | Web UI / vSphere API | **no** — no prompt channel exists, and hostd cannot load the module |
 
 Unenrolled accounts — including one an attacker adds — are **refused** on SSH and
@@ -144,7 +150,8 @@ Stated plainly, because the failure modes matter more than the feature.
   warn you about because it only proves that `root` can verify a code. The intended
   fix (`exempt_uid_above=10000`) is described in
   [the design doc](docs/esxi-mfa-design.md#domain-ad-users-are-blocked-if-unenrolled).
-- **Public-key `ssh host 'cmd'`, `scp` and `sftp` bypass both layers.** Accepted
+- **Public-key `ssh host 'cmd'` without a terminal, `scp` and `sftp` bypass both
+  layers.** Accepted
   deliberately: closing it means denying public-key auth at the `account` phase,
   which breaks key-based automation. It is also, usefully, the emergency channel
   that lets you disarm MFA when something goes wrong.
@@ -162,6 +169,13 @@ Stated plainly, because the failure modes matter more than the feature.
   the host. That needs reach beyond the datastore, which is why the key is not on
   one.
 - **`root` is a shared account**, so its seed is shared by everyone who uses it.
+- **An `esxcli system ssh server config set` removes the sshd gate.** The config
+  store rewrites `/etc/ssh/sshd_config` and has no key for `ForceCommand`. The gate
+  comes back at the next boot or with `install.sh --boot`. Until then, only the
+  profile layer guards public-key shells, and a timed Ctrl+C can skip it. Login
+  shells put the gate back after login and after every `esxcli` command, and warn
+  if they cannot. A change made outside a shell (Host Client, vCenter) stays
+  until one of those, the next boot, or `install.sh --sshd`.
 - **Under secure boot, layer 2 does not run at all** (`/etc/profile.local` is
   skipped) and the boot-time re-apply does not happen — so MFA silently stops
   enforcing after a reboot.
@@ -174,7 +188,8 @@ Stated plainly, because the failure modes matter more than the feature.
 
 ```
 mfa/esxi/pam_esximfa.c     layer 1 — the PAM module (C; VIB-delivered)
-mfa/esxi/mfa-profile.sh    layer 2 — the login-shell prompt
+mfa/esxi/mfa-gate.sh       layer 2 — sshd ForceCommand, prompts before the shell
+mfa/esxi/mfa-profile.sh    layer 2 — the login-shell prompt (console; SSH fallback)
 mfa/esxi/esximfa           enrol / verify / status / config-check / reseal / migrate,
                            seed sealing, store authentication, QR
 mfa/esxi/qrcode_mini.py    pure-Python QR encoder (ESXi has no qrcode module)
@@ -183,8 +198,8 @@ mfa/esxi/uninstall.sh      removes enforcement; --purge also deletes the store, 
                            key and the config
 mfa/build-vib.sh           compile the module and package the VIB
 mfa/mkvib.py               VIB + offline-bundle packager (see below)
-mfa/tests/                 seed sealing, store authentication, layer-2 exemption,
-                           QR decode, host login-path matrix
+mfa/tests/                 seed sealing, store authentication, layer-2 exemption
+                           and interrupts, QR decode, host login-path matrix
 docs/                      design rationale and operational runbook
 ```
 

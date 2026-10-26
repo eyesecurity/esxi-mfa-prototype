@@ -129,7 +129,7 @@ VENDOR=Example VERSION=0.2.0 ./build-vib.sh
 
 ### What you get, and how to check it
 
-The payload is exactly six files. `mkvib.py` normalises modes for reproducible
+The payload is exactly seven files. `mkvib.py` normalises modes for reproducible
 builds — anything with an execute bit becomes `0755`, everything else `0644`:
 
 ```
@@ -137,6 +137,7 @@ opt/esximfa/lib/pam_esximfa.so    0755    (compiled from mfa/esxi/pam_esximfa.c)
 opt/esximfa/bin/esximfa           0755
 opt/esximfa/bin/install.sh        0755
 opt/esximfa/bin/mfa-profile.sh    0755
+opt/esximfa/bin/mfa-gate.sh       0755
 opt/esximfa/bin/uninstall.sh      0755
 opt/esximfa/bin/qrcode_mini.py    0644
 ```
@@ -260,7 +261,8 @@ It will, in order:
    installs the line as `optional` instead, so logins keep working. *You cannot lock
    yourself out by running the installer.*
 5. Wire layer 1 into `/etc/pam.d/system-auth-tally`, layer 2 into
-   `/etc/profile.local`, and a re-apply hook into `/etc/rc.local.d/local.sh`.
+   `/etc/ssh/sshd_config` (a `ForceCommand`) and `/etc/profile.local`, and a
+   re-apply hook into `/etc/rc.local.d/local.sh`.
 6. Run `/sbin/auto-backup.sh`, because `/etc` is a ramdisk and none of those edits
    survive a reboot otherwise.
 
@@ -358,6 +360,8 @@ Verify the paths you actually depend on, not just the one you are sitting in:
 ```sh
 # public-key interactive — expect layer 2 to prompt
 ssh -i <key> root@<esxi-host>
+
+# Ctrl+C at that prompt — expect "MFA interrupted — closing session."
 
 # public-key one-shot — expect NO prompt (the documented gap, and your escape hatch)
 ssh -i <key> root@<esxi-host> 'echo ok'
@@ -511,8 +515,9 @@ ssh -i <key> root@<esxi-host> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-ta
 
 Two things that will trip you up:
 
-- **Use the `ssh host 'cmd'` form.** An interactive `ssh root@<esxi-host>` triggers
-  layer 2 and will ask you for a code.
+- **Use the `ssh host 'cmd'` form, without `-t`.** An interactive
+  `ssh root@<esxi-host>`, or any session with a terminal, triggers layer 2 and will
+  ask you for a code.
 - **That lasts only until the next boot** — the boot hook re-applies the line. For a
   durable disarm, run the uninstaller instead:
 

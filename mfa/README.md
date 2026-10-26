@@ -33,12 +33,20 @@ Everything ESXi does that will surprise you: [`../GOTCHAS.md`](../GOTCHAS.md).
 | | Covers | Mechanism |
 | --- | --- | --- |
 | **Layer 1** `pam_esximfa.so` | password / keyboard-interactive SSH, console | first rule of the `auth` stack in `system-auth-tally` |
-| **Layer 2** `mfa-profile.sh` | interactive login shells, **including public-key logins** | sourced from `/etc/profile.local` |
+| **Layer 2** `mfa-gate.sh` | SSH sessions with a terminal, **including public-key logins** | sshd `ForceCommand`, runs before the shell |
+| **Layer 2** `mfa-profile.sh` | interactive login shells (console; SSH fallback) | sourced from `/etc/profile.local` |
 
 Layer 2 exists because OpenSSH never calls `pam_authenticate` for `publickey`, so
 layer 1 is not invoked at all for key-based logins — and planting a key is a
 standard ESXi persistence step. Layer 2 fires only when `ESXI_MFA_PASSED` is absent,
 so a password login is never asked twice.
+
+On SSH it runs as sshd's `ForceCommand`, in a non-interactive shell, before the
+user's shell exists. The profile hook alone is not enough there: an interactive
+shell that gets Ctrl+C while it reads a startup file drops to its prompt, and on
+ESXi a Ctrl+C within about 50 ms of the first output lands before the profile's
+trap is set. The config store owns `sshd_config` and has no key for
+`ForceCommand`, so `install.sh --boot` writes the line back after each boot.
 
 ## Seeds are sealed at rest
 
@@ -71,7 +79,7 @@ for what sealing does and does not buy.
 
 **Accepted gaps**
 
-- pubkey `ssh host 'cmd'`, `scp` and `sftp` are not covered — and being a file-read
+- pubkey `ssh host 'cmd'` without a terminal, `scp` and `sftp` are not covered — and being a file-read
   channel, that also reaches both the store and the key.
 - **The Web UI / vSphere API is password-only.** No prompt channel exists there, and
   hostd cannot load the module, so the PAM line uses
@@ -83,7 +91,8 @@ for what sealing does and does not buy.
 
 ```
 esxi/pam_esximfa.c      layer 1 (C, VIB-delivered — execInstalledOnly requires it)
-esxi/mfa-profile.sh     layer 2
+esxi/mfa-gate.sh        layer 2 on SSH (sshd ForceCommand)
+esxi/mfa-profile.sh     layer 2 in login shells (console; SSH fallback)
 esxi/esximfa            TOTP enrol/verify/status/config-check/reseal/migrate, seed
                         sealing, store authentication, QR encoder
 esxi/qrcode_mini.py     pure-Python QR (ESXi has no qrcode module)
@@ -92,8 +101,8 @@ esxi/uninstall.sh       removes enforcement; --purge also deletes the store, the
                         and the config
 build-vib.sh            compile + package (runs on a Linux build machine)
 mkvib.py                VIB/offline-bundle packager — stdlib-only, no vibauthor
-tests/                  seed sealing, store authentication, layer-2 exemption,
-                        QR decode, host login matrix
+tests/                  seed sealing, store authentication, layer-2 exemption
+                        and interrupts, QR decode, host login matrix
 ```
 
 ## Install
@@ -172,5 +181,6 @@ applies.
 It is the only writable node every login traverses, so anything else that hooks ESXi
 authentication lands in the same file. The installer here only ever adds and removes
 its own marked lines, and refuses to write a version that has lost `pam_tally2`.
-Same discipline for `/etc/rc.local.d/local.sh` and `/etc/profile.local`. If you
+Same discipline for `/etc/rc.local.d/local.sh`, `/etc/profile.local` and
+`/etc/ssh/sshd_config`. If you
 extend this, keep that property.

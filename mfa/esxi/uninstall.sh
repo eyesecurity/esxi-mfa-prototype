@@ -1,10 +1,10 @@
 #!/bin/sh
 # uninstall.sh — remove ESXi TOTP MFA. Runs ON the ESXi host.
 #
-# Order is deliberate: the PAM line goes first, then the profile stanza, then the
-# boot hook. Every step removes an enforcement point before anything it depends on
-# disappears, so an interrupted uninstall always leaves the host *more* reachable,
-# never less.
+# Order is deliberate: the sshd gate goes first, then the PAM line, then the
+# profile stanza, then the boot hook. Every step removes an enforcement point
+# before anything it depends on disappears, so an interrupted uninstall always
+# leaves the host *more* reachable, never less.
 #
 # Enrolment secrets on the datastore are left alone unless --purge is given, so an
 # accidental uninstall does not force everyone to re-enrol.
@@ -13,6 +13,7 @@ set -u
 
 PAM_FILE=/etc/pam.d/system-auth-tally
 PROFILE_LOCAL=/etc/profile.local
+SSHD_CONFIG=/etc/ssh/sshd_config
 LOCAL_SH=/etc/rc.local.d/local.sh
 CONF_DIR=/etc/esxi-mfa
 HELPER=/opt/esximfa/bin/esximfa
@@ -22,7 +23,19 @@ PURGE=0
 
 log() { echo "$*"; }
 
-# --- 1. PAM ------------------------------------------------------------------
+# --- 1. sshd gate ------------------------------------------------------------
+# The config store regenerates this file at boot anyway; removing the stanza
+# makes it take effect from the next login rather than the next reboot.
+if grep -q "esxi-mfa begin" "$SSHD_CONFIG" 2>/dev/null; then
+	tmp=/tmp/.mfa.sshd.$$
+	sed '/esxi-mfa begin/,/esxi-mfa end/d' "$SSHD_CONFIG" > "$tmp"
+	[ -s "$tmp" ] && cat "$tmp" > "$SSHD_CONFIG" && log "sshd: gate removed"
+	rm -f "$tmp"
+else
+	log "sshd: no gate present"
+fi
+
+# --- 2. PAM ------------------------------------------------------------------
 # Other tools may share this file, so filter only our own line.
 if grep -q "pam_esximfa" "$PAM_FILE" 2>/dev/null; then
 	tmp=/tmp/.mfa.un.$$
@@ -40,7 +53,7 @@ else
 	log "PAM: no line present"
 fi
 
-# --- 2. profile layer --------------------------------------------------------
+# --- 3. profile layer --------------------------------------------------------
 if grep -q "esxi-mfa begin" "$PROFILE_LOCAL" 2>/dev/null; then
 	tmp=/tmp/.mfa.prof.$$
 	sed '/esxi-mfa begin/,/esxi-mfa end/d' "$PROFILE_LOCAL" > "$tmp"
@@ -50,7 +63,7 @@ else
 	log "profile: no stanza present"
 fi
 
-# --- 3. boot hook ------------------------------------------------------------
+# --- 4. boot hook ------------------------------------------------------------
 if grep -q "esxi-mfa begin" "$LOCAL_SH" 2>/dev/null; then
 	tmp=/tmp/.mfa.local.$$
 	sed '/esxi-mfa begin/,/esxi-mfa end/d' "$LOCAL_SH" > "$tmp"
@@ -60,7 +73,7 @@ else
 	log "boot hook: not present"
 fi
 
-# --- 4. secrets --------------------------------------------------------------
+# --- 5. secrets --------------------------------------------------------------
 # Resolve both locations before deleting anything.
 STORE_DIR=$("$HELPER" status 2>/dev/null | sed -n 's|^store: \(.*\)/store.json$|\1|p')
 KEY_FILE=$("$HELPER" keypath 2>/dev/null)
