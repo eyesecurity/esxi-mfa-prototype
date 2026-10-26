@@ -45,9 +45,15 @@ On the **host**:
 
   ```sh
   esxcli system ntp set --server=<ntp-server> --enabled=true
-  esxcli network firewall ruleset set -e true -r ntpClient
+  esxcli network firewall ruleset list -r ntpClient   # expect: Enabled: true
   esxcli system ntp get                 # expect: Enabled: true
   ```
+
+  On 8.0 the `ntpClient` ruleset belongs to the NTP service, which opens it
+  when NTP is enabled. `ruleset set` on it fails with *Can not enable/disable
+  this ruleset, it is owned by system service* — that is expected.
+  `Time Synchronized: true` takes a few minutes to appear; wait for it before
+  you enrol, because the installer makes you type a working code.
 - **Acceptance level `CommunitySupported`**, for the unsigned VIB.
 
   ```sh

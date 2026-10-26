@@ -112,7 +112,7 @@ check_clock() {
 		log "REFUSING: NTP is not enabled on this host, and TOTP depends on the clock."
 		log "  Enable it, then re-run:"
 		log "    esxcli system ntp set --server=<ntp-server> --enabled=true"
-		log "    esxcli network firewall ruleset set -e true -r ntpClient"
+		log "  On 8.0 the ntpClient firewall ruleset opens with the NTP service."
 		log "  Or re-run with --allow-unsynced if you accept the risk."
 		exit 1
 	fi

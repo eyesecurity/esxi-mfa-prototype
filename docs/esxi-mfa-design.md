@@ -570,8 +570,11 @@ reboot*, not just at install:
 
 ```sh
 esxcli system ntp set --server=<reachable-ntp> --enabled=true
-esxcli network firewall ruleset set -e true -r ntpClient
+esxcli system ntp get    # Time Synchronized: true, after a few minutes
 ```
+
+There is no firewall step on 8.0: the `ntpClient` ruleset is owned by the NTP
+service and opens when NTP is enabled; `ruleset set` on it is refused.
 
 Serving time from a nearby jump host is a legitimate answer for an air-gapped
 segment. Ours went from about −3 s of skew to well under a second, which is the
