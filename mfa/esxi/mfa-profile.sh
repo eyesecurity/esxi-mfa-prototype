@@ -53,10 +53,14 @@ _esximfa_check() {
 	# Do NOT fail closed — a shell with no tty is the accepted gap, and denying it
 	# would break every automated path without actually adding security (the
 	# attacker simply uses `ssh host 'cmd'`, which never sources this file).
-	case $- in
-	*i*) ;;
-	*) return 0 ;;
-	esac
+	# mfa-gate.sh sources this from a non-interactive shell on purpose, with a
+	# terminal; only the tty test applies there.
+	if [ "${_esximfa_gate:-}" != "1" ]; then
+		case $- in
+		*i*) ;;
+		*) return 0 ;;
+		esac
+	fi
 	[ -t 0 ] || return 0
 
 	# Helper missing or unusable: fail OPEN and say so loudly. The console and

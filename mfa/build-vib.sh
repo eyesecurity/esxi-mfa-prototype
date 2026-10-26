@@ -72,6 +72,7 @@ install -m 0555 "$WORK/pam_esximfa.so"   "$ROOT/opt/esximfa/lib/pam_esximfa.so"
 install -m 0555 "$SRC/esximfa"           "$ROOT/opt/esximfa/bin/esximfa"
 install -m 0444 "$SRC/qrcode_mini.py"    "$ROOT/opt/esximfa/bin/qrcode_mini.py"
 install -m 0555 "$SRC/mfa-profile.sh"    "$ROOT/opt/esximfa/bin/mfa-profile.sh"
+install -m 0555 "$SRC/mfa-gate.sh"       "$ROOT/opt/esximfa/bin/mfa-gate.sh"
 install -m 0555 "$SRC/install.sh"        "$ROOT/opt/esximfa/bin/install.sh"
 install -m 0555 "$SRC/uninstall.sh"      "$ROOT/opt/esximfa/bin/uninstall.sh"
 
