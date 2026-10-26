@@ -105,7 +105,7 @@ ssh root@<esxi>                 # expect: Verification code:  then Password:
 
 ```sh
 # on the host
-esximfa status                  # enrolment, remaining bypass codes, seed key state
+/opt/esximfa/bin/esximfa status  # enrolment, remaining bypass codes, seed key state
 ```
 
 Expect `key: /vmfs/volumes/OSDATA-<uuid>/esxi-mfa/seed.key (ok)` and `sealed` in the
@@ -145,8 +145,8 @@ EXEMPT_USERS=vpxuser,dcui,breakglass
 ```
 
 ```sh
-esximfa config-check                   # confirms what will be in force
-/opt/esximfa/bin/install.sh --boot      # applies it to /etc and the PAM line
+/opt/esximfa/bin/esximfa config-check  # confirms what will be in force
+/opt/esximfa/bin/install.sh --boot     # applies it to /etc and the PAM line
 ```
 
 Account names only (`[A-Za-z0-9_.,-]`): both layers reject anything else and fall
@@ -172,7 +172,7 @@ genuinely what drives the decision.
 ### Check it landed
 
 ```sh
-esximfa config-check
+/opt/esximfa/bin/esximfa config-check
 ```
 
 Expect `in force: both layers use exempt=…`. That line is the point of running it:
@@ -228,16 +228,16 @@ lists impossible to desynchronise, and what `config-check` reports on.
 ## 2. Day-to-day
 
 ```sh
-esximfa status                  # enrolment, bypass codes, key and store-tag state
-esximfa enroll <user>           # new user (QR + 10 codes)
-esximfa enroll <user> --force   # re-enrol; invalidates old authenticator + codes
-esximfa test <user>             # prove a code verifies, changes nothing
-esximfa keypath                 # where the seed key lives
-esximfa confpath                # where the canonical config lives
-esximfa config-check            # validate the config BEFORE applying it
-esximfa migrate                 # seal plaintext seeds + authenticate the store
-esximfa reseal                  # (re)authenticate the store; upgrade path
-esximfa unenroll <user>         # NOTE: unenrolled accounts are DENIED on SSH/console
+/opt/esximfa/bin/esximfa status                 # enrolment, bypass codes, key and store-tag state
+/opt/esximfa/bin/esximfa enroll <user>          # new user (QR + 10 codes)
+/opt/esximfa/bin/esximfa enroll <user> --force  # re-enrol; invalidates old authenticator + codes
+/opt/esximfa/bin/esximfa test <user>            # prove a code verifies, changes nothing
+/opt/esximfa/bin/esximfa keypath                # where the seed key lives
+/opt/esximfa/bin/esximfa confpath               # where the canonical config lives
+/opt/esximfa/bin/esximfa config-check           # validate the config BEFORE applying it
+/opt/esximfa/bin/esximfa migrate                # seal plaintext seeds + authenticate the store
+/opt/esximfa/bin/esximfa reseal                 # (re)authenticate the store; upgrade path
+/opt/esximfa/bin/esximfa unenroll <user>        # NOTE: unenrolled accounts are DENIED on SSH/console
 ```
 
 Config lives beside the seed key — `esximfa confpath` prints it, normally
@@ -255,7 +255,7 @@ reasoning as the key, so **back the config up with the key**. Details:
 
 ```sh
 vi $(esximfa confpath)
-esximfa config-check                  # catch what is otherwise silent
+/opt/esximfa/bin/esximfa config-check  # catch what is otherwise silent
 /opt/esximfa/bin/install.sh --boot     # apply: rewrites /etc and the PAM line
 ```
 
@@ -292,7 +292,7 @@ the PAM file, read back from the file rather than from what it meant to write.
 Seeds in the store are sealed. The key is **not** on the datastore, on purpose:
 
 ```sh
-esximfa keypath
+/opt/esximfa/bin/esximfa keypath
 # /vmfs/volumes/OSDATA-<uuid>/esxi-mfa/seed.key      0600, 32 bytes
 ```
 
@@ -331,9 +331,9 @@ which `esximfa status` flags, because an ESXi upgrade can lose it.
 ```sh
 KEY=$(esximfa keypath)
 mkdir -p "$(dirname "$KEY")" && chmod 0700 "$(dirname "$KEY")"
-vi "$KEY"                      # paste the KEY_V1= line from your backup
+vi "$KEY"                        # paste the KEY_V1= line from your backup
 chmod 0600 "$KEY"
-esximfa status                 # expect key: ... (ok)
+/opt/esximfa/bin/esximfa status  # expect key: ... (ok)
 ```
 
 No `auto-backup.sh` needed — OSDATA persists on its own.
@@ -345,8 +345,8 @@ you fix it — `esximfa status` and every boot's `syslog.log` say so. You are no
 locked out; you are unprotected, which is worse if unnoticed. Recover by re-enrolling:
 
 ```sh
-esximfa status                          # confirm which accounts are affected
-esximfa enroll <user> --force           # new QR + new bypass codes
+/opt/esximfa/bin/esximfa status                 # confirm which accounts are affected
+/opt/esximfa/bin/esximfa enroll <user> --force  # new QR + new bypass codes
 ```
 
 Use `enroll --force`, not `unenroll` then `enroll`: writing the store requires the

@@ -299,7 +299,7 @@ Seeds are sealed at rest, and the key deliberately does **not** live on the
 datastore:
 
 ```sh
-esximfa keypath
+/opt/esximfa/bin/esximfa keypath
 # /vmfs/volumes/OSDATA-<uuid>/esxi-mfa/seed.key      0600, 32 bytes
 ```
 
@@ -342,12 +342,12 @@ ssh root@<esxi-host>
 Then check the state of things:
 
 ```sh
-esximfa status
+/opt/esximfa/bin/esximfa status
 ```
 
 Expect a `store:` line, a `conf:` line, `key: … (ok)`, `tag: authenticated by the
 seed key`, and `sealed` in the SEED column for every enrolled user. If SEED says
-`plaintext`, or the tag is `MISSING`, run `esximfa migrate`.
+`plaintext`, or the tag is `MISSING`, run `/opt/esximfa/bin/esximfa migrate`.
 
 A tag reported as **INVALID** means the store was modified by something that does
 not hold the key. That is an incident rather than a fault — logins are refused,
@@ -409,8 +409,8 @@ EXEMPT_USERS=vpxuser,dcui,breakglass
 ```
 
 ```sh
-esximfa config-check                   # says what will be in force
-/opt/esximfa/bin/install.sh --boot      # apply to /etc and the PAM line
+/opt/esximfa/bin/esximfa config-check  # says what will be in force
+/opt/esximfa/bin/install.sh --boot     # apply to /etc and the PAM line
 ```
 
 Account names only (`[A-Za-z0-9_.,-]`) — anything else is rejected and the list
@@ -423,8 +423,8 @@ storage and the boot hook regenerates `/etc` from it at every boot.
 ### Prove it, before you need it
 
 ```sh
-esximfa config-check            # expect: "in force: both layers use exempt=..."
-ssh breakglass@<esxi-host>      # expect NO code prompt, straight to a shell
+/opt/esximfa/bin/esximfa config-check  # expect: "in force: both layers use exempt=..."
+ssh breakglass@<esxi-host>             # expect NO code prompt, straight to a shell
 ```
 
 `config-check` compares what you configured against what layer 1 is *actually*
@@ -454,9 +454,9 @@ the list and re-applying denies it at layer 1 as unenrolled.
 ## Step 8 — Enrol everyone else
 
 ```sh
-esximfa enroll <user>            # QR + 10 bypass codes, shown once
-esximfa test <user>              # prove a code verifies; changes nothing
-esximfa status                   # who is enrolled, codes left, seed key state
+/opt/esximfa/bin/esximfa enroll <user>  # QR + 10 bypass codes, shown once
+/opt/esximfa/bin/esximfa test <user>    # prove a code verifies; changes nothing
+/opt/esximfa/bin/esximfa status         # who is enrolled, codes left, seed key state
 ```
 
 **Enrol every account that logs in before you rely on enforcement.** Unenrolled
@@ -472,7 +472,7 @@ hostd without a host shell.
 
 ```sh
 vi $(esximfa confpath)
-esximfa config-check                  # do not skip this
+/opt/esximfa/bin/esximfa config-check  # do not skip this
 /opt/esximfa/bin/install.sh --boot     # apply
 ```
 
