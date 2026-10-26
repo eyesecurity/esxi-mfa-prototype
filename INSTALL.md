@@ -194,6 +194,7 @@ the target, that check is the thing that saves you; do not switch it off with
 `MKVIB=/path/to/other-builder.py ./build-vib.sh` swaps in a different packager (it is
 called as `<tool> build --spec <spec.json> --root <tree> --out <dir>`) if you would
 rather use `vibauthor` or the ESXi Packaging Kit.
+
 ---
 
 ## Step 2 — Copy it to the host
@@ -211,6 +212,18 @@ scp mfa/dist/*_esximfa_*.vib root@<esxi-host>:/tmp/
 ```sh
 ssh root@<esxi-host>
 esxcli software vib install -v /tmp/<file>.vib
+```
+
+Expected output (version numbers will match your build):
+
+```text
+Installation Result
+   Message: Operation finished successfully.
+   VIBs Installed: ESXiMFA_bootbank_esximfa_0.1.0-0.0.1
+   VIBs Removed:
+   VIBs Skipped:
+   Reboot Required: false
+   DPU Results:
 ```
 
 Note `-v` takes an **absolute** path. If you skipped setting the acceptance level in
