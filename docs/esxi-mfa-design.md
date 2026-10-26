@@ -111,8 +111,17 @@ normally arrives with `ESXI_MFA_PASSED` and never reaches this check. It reaches
 when layer 1 is disarmed or in `optional` mode, and refusing it there would turn the
 documented disarm into a lockout of password `scp`.
 
+Measured on 8.0U3: unlisted key refused on `ssh host 'cmd'`, `ssh -T`, `scp` and
+`sftp` (modern `scp` runs over the sftp subsystem, and is logged as `sftp-server`);
+listed key allowed on all four; either key still asked for a code with a terminal; a
+0.1.x stanza upgraded in place by `install.sh --sshd`. The first build used `tr`,
+which ESXi's busybox does not have, and so matched no listed key at all — the
+off-host test now offers only the applets ESXi ships.
+
 What it does not cover: while the gate is missing from `sshd_config`, the old gap is
-back, as the ForceCommand line is what runs the check. A listed key is a complete
+back, as the ForceCommand line is what runs the check. Measured: after
+`esxcli system ssh server config set`, an unlisted key ran `ssh host 'cmd'` again,
+until the next interactive login re-added the gate. A listed key is a complete
 bypass, by design. And a key restricted with `command=` in `authorized_keys` is
 overridden by the ForceCommand already: the gate runs the client's command instead.
 
@@ -512,7 +521,7 @@ Measured on the test host with the module wired `requisite`
 | password SSH, wrong code | 3 retries, then denied |
 | pubkey interactive, correct code | layer 2 prompts, session opens |
 | pubkey interactive, wrong code | session closed |
-| pubkey `ssh host 'cmd'` | succeeds — measured before `EXEMPT_KEYS`; now refused unless the key is listed |
+| pubkey `ssh host 'cmd'`, `ssh -T`, `scp`, `sftp` | refused, and logged, unless the key is in `EXEMPT_KEYS`; with it listed all four work, and `ssh -t` still asks for a code |
 
 Additionally verified by hand:
 

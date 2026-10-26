@@ -41,7 +41,10 @@ _esximfa_notty() {
 	_esximfa_user="${USER:-${LOGNAME:-}}"
 	_esximfa_from="${SSH_CONNECTION%% *}"
 	# The command is the client's choice and goes to syslog: one line, bounded.
-	_esximfa_cmd=$(printf '%s' "${SSH_ORIGINAL_COMMAND:-(shell)}" | tr '\n\r\t' '   ' | cut -c1-200)
+	# awk, not tr: ESXi's busybox has no tr.
+	_esximfa_cmd=$(printf '%s\n' "${SSH_ORIGINAL_COMMAND:-(shell)}" \
+	              | awk '{ gsub(/[\r\t]/, " "); printf "%s%s", (NR > 1 ? " " : ""), $0 }' \
+	              | cut -c1-200)
 
 	# Same parse, validation and fallback as mfa-profile.sh and install.sh.
 	_esximfa_exempt=$(sed -n 's/^EXEMPT_USERS=//p' "$_esximfa_conf" 2>/dev/null \
@@ -77,7 +80,7 @@ _esximfa_notty() {
 	# value, like EXEMPT_USERS — but with no fallback, as there is no default key.
 	# Blanks dropped: a space after a comma is an easy slip, and harmless here.
 	_esximfa_keys=$(sed -n 's/^EXEMPT_KEYS=//p' "$_esximfa_conf" 2>/dev/null \
-	              | sed -n '1p' | tr -d '" \t\r')
+	              | awk '{ gsub(/[" \t\r]/, ""); print; exit }')
 	case "$_esximfa_keys" in
 	*[!A-Za-z0-9+/:,]*)
 		logger -t esximfa -p auth.warning "sshd gate: EXEMPT_KEYS has invalid characters, ignored" 2>/dev/null

@@ -120,7 +120,7 @@ Measured on **ESXi 8.0 Update 3, build-24677879**, secure boot off, not domain-j
 | Password SSH, wrong code | 3 retries, then denied |
 | Public-key interactive, correct code | layer 2 prompts, session opens |
 | Public-key interactive, wrong code | session closed |
-| Public-key `ssh host 'cmd'` | succeeded — measured before `EXEMPT_KEYS`; now refused unless the key is listed |
+| Public-key `ssh host 'cmd'`, `ssh -T`, `scp`, `sftp` | refused, and logged, unless the key is in `EXEMPT_KEYS`; with it listed all four work, and `ssh -t` still asks for a code |
 
 Also verified by hand: Web UI logins unchanged; a simulated backdoor account refused
 on SSH but admitted to the Web UI; bypass codes consumed correctly (10/10 → 9/10);

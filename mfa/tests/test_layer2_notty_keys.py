@@ -12,7 +12,8 @@ The key a session used comes from sshd's ExposeAuthInfo file ($SSH_USER_AUTH),
 which is reproduced here with real keys and the real ssh-keygen, so the
 fingerprints compared are the ones the host computes.
 
-busybox stands in for ESXi's shell and its sed, tr, cut, awk and grep.
+busybox stands in for ESXi's shell and its sed, cut, awk and grep. Nothing
+else is on PATH: ESXi's busybox lacks applets a desktop one has (tr, for one).
 
 Usage:  python3 test_layer2_notty_keys.py
 """
@@ -43,7 +44,9 @@ class Host:
         self.dir = tempfile.mkdtemp(prefix="esximfa-notty-")
         bindir = os.path.join(self.dir, "bin")
         os.mkdir(bindir)
-        for applet in ("sh", "sed", "tr", "cut", "awk", "grep", "cat"):
+        # Only applets ESXi 8.0U3's busybox has. It has no tr, and a gate that
+        # used tr passed here while failing on the host.
+        for applet in ("sh", "sed", "cut", "awk", "grep", "cat"):
             os.symlink(BUSYBOX, os.path.join(bindir, applet))
         self.syslog = os.path.join(self.dir, "syslog")
         with open(os.path.join(bindir, "logger"), "w") as fh:

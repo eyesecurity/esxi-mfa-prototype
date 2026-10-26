@@ -162,7 +162,7 @@ passes 5 of 5.
 | Password SSH, wrong code | 3 retries, then denied. |
 | Public-key interactive, correct code | Layer 2 prompts. The session opens. |
 | Public-key interactive, wrong code | The session closes. |
-| Public-key `ssh host 'cmd'` | Succeeded. We measured this before `EXEMPT_KEYS`. Now it is refused, unless the key is listed. |
+| Public-key `ssh host 'cmd'`, `ssh -T`, `scp`, `sftp` | Refused and logged, unless the key is in `EXEMPT_KEYS`. With the key listed, all four work. `ssh -t` still asks for a code. |
 
 We also checked these by hand:
 
