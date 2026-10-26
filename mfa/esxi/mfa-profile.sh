@@ -25,6 +25,12 @@ if [ "${ESXI_MFA_PASSED:-}" = "1" ]; then
 	return 0 2>/dev/null || true
 else
 
+# Ctrl+C at the prompt must end the session, not skip the check. With no trap, an
+# interactive ash that takes SIGINT while sourcing a startup file abandons the
+# file and drops straight to the prompt — a shell with no code asked for at all.
+# Set first, before anything that could be interrupted; cleared at the bottom.
+trap 'stty echo 2>/dev/null; echo >&2; echo "MFA interrupted — closing session." >&2; exit 1' INT QUIT TSTP
+
 _esximfa_check() {
 	_esximfa_helper=/opt/esximfa/bin/esximfa
 	_esximfa_conf=/etc/esxi-mfa/esximfa.conf
@@ -178,6 +184,7 @@ if ! _esximfa_check; then
 	exit 1
 fi
 
+trap - INT QUIT TSTP
 unset -f _esximfa_check 2>/dev/null
 unset _esximfa_helper _esximfa_conf _esximfa_exempt _esximfa_user _esximfa_code _esximfa_n _esximfa_rc \
       _esximfa_rc_read _esximfa_rc_probe _esximfa_x 2>/dev/null
