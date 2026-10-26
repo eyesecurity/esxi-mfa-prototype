@@ -93,7 +93,7 @@ list, so exempting an account is a single edit.
 | Password SSH (and keyboard-interactive) | **yes** — layer 1 |
 | Physical console / DCUI | **yes** — layer 1 |
 | Public-key SSH with a terminal: a shell, or `ssh -t host 'cmd'` | **yes** — layer 2 |
-| Public-key `ssh host 'cmd'` without a terminal, `scp`, `sftp` | **no** — accepted gap, and your emergency channel |
+| Public-key `ssh host 'cmd'` without a terminal, `scp`, `sftp` | **refused** — no code can be asked, so only keys listed in `EXEMPT_KEYS` may; every such session is logged |
 | Web UI / vSphere API | **no** — no prompt channel exists, and hostd cannot load the module |
 
 Unenrolled accounts — including one an attacker adds — are **refused** on SSH and
@@ -120,7 +120,7 @@ Measured on **ESXi 8.0 Update 3, build-24677879**, secure boot off, not domain-j
 | Password SSH, wrong code | 3 retries, then denied |
 | Public-key interactive, correct code | layer 2 prompts, session opens |
 | Public-key interactive, wrong code | session closed |
-| Public-key `ssh host 'cmd'` | succeeds — the accepted gap, unchanged |
+| Public-key `ssh host 'cmd'` | succeeded — measured before `EXEMPT_KEYS`; now refused unless the key is listed |
 
 Also verified by hand: Web UI logins unchanged; a simulated backdoor account refused
 on SSH but admitted to the Web UI; bypass codes consumed correctly (10/10 → 9/10);
@@ -136,7 +136,8 @@ Since then, on the same host:
 | One config edit exempts an account from both layers | exempt account reaches a shell with no prompt, `root` on the same host is still challenged, un-exempting it denies at layer 1 |
 
 Off-host suites, runnable anywhere: `test_seed_crypto.py` (47), `test_store_integrity.py`
-(54), `test_layer2_exempt.py` (24), `mkvib.py selftest`.
+(54), `test_layer2_exempt.py` (24), `test_layer2_notty_keys.py` (25),
+`test_install_sshd.py` (12), `mkvib.py selftest`.
 
 ## Known gaps
 
@@ -150,11 +151,13 @@ Stated plainly, because the failure modes matter more than the feature.
   warn you about because it only proves that `root` can verify a code. The intended
   fix (`exempt_uid_above=10000`) is described in
   [the design doc](docs/esxi-mfa-design.md#domain-ad-users-are-blocked-if-unenrolled).
-- **Public-key `ssh host 'cmd'` without a terminal, `scp` and `sftp` bypass both
-  layers.** Accepted
-  deliberately: closing it means denying public-key auth at the `account` phase,
-  which breaks key-based automation. It is also, usefully, the emergency channel
-  that lets you disarm MFA when something goes wrong.
+- **A key in `EXEMPT_KEYS` runs commands with no code.** `ssh host 'cmd'`, `scp`
+  and `sftp` have no terminal to ask on, so key logins of that kind are refused
+  unless the key's fingerprint is listed. A listed key is a complete bypass for
+  whoever holds it: list automation keys and your break-glass key, nothing else.
+  Allowed or refused, each such session is logged (`esximfa: sshd gate: no-tty`).
+  While the sshd gate is missing — secure boot, or ESXi has rebuilt
+  `sshd_config` and it has not been re-added yet — unlisted keys pass again.
 - **The Web UI / vSphere API is password-only**, including for unenrolled accounts.
   Closing it needs a *signed* VIB installing into `/lib/security`.
 - **Secrets live on the host.** Root can read the seed store and the key, and forge

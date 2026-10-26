@@ -212,6 +212,12 @@ ON_TAMPER=deny
 # else is rejected by the installer, because PAM splits this into module
 # arguments. Layer 2 reads this same list, so one edit covers both layers.
 #EXEMPT_USERS=vpxuser,dcui
+# SSH keys allowed to run commands with no terminal (`ssh host 'cmd'`, scp,
+# sftp), where no code can be asked. Comma-separated SHA256 fingerprints, as
+# printed by `ssh-keygen -lf`. Every other key gets a code prompt with a
+# terminal and is refused without one. List your automation keys and your
+# break-glass key here — anyone holding one has root without a code.
+#EXEMPT_KEYS=SHA256:...
 EOF
 		chmod 0600 "$canon"
 	fi
@@ -349,22 +355,37 @@ patch_profile() {
 # still there, a bare path would fail every SSH login on the host; this falls back
 # to what sshd does without a ForceCommand. Not a weakness — removing the VIB
 # already takes root.
+#
+# `exposeauthinfo yes` hands the gate the key a session logged in with, which is
+# how it tells an EXEMPT_KEYS key from any other on sessions without a terminal.
+# A stanza written by an older version lacks it, and is replaced.
 patch_sshd() {
 	if [ ! -f "$SSHD_CONFIG" ] || [ ! -x "$SSHD" ]; then
 		log "WARNING: $SSHD_CONFIG or $SSHD missing — sshd gate not wired;"
 		log "         layer 2 is left to profile.local alone"
 		return 0
 	fi
-	if grep -q "esxi-mfa begin" "$SSHD_CONFIG" 2>/dev/null; then
+	if sed -n '/esxi-mfa begin/,/esxi-mfa end/p' "$SSHD_CONFIG" 2>/dev/null \
+	   | grep -q '^exposeauthinfo yes'; then
 		[ "$BOOT" = "1" ] || log "sshd: gate already present"
 		return 0
 	fi
+	base=/tmp/.mfa.sshd.base.$$
+	sed '/esxi-mfa begin/,/esxi-mfa end/d' "$SSHD_CONFIG" > "$base" ||
+		{ rm -f "$base"; log "WARNING: cannot read $SSHD_CONFIG"; return 0; }
 	# sshd honours only the first ForceCommand. Someone else's would win, or ours
 	# would replace theirs — neither is ours to decide.
-	if grep -qi '^[[:space:]]*forcecommand' "$SSHD_CONFIG"; then
+	if grep -qi '^[[:space:]]*forcecommand' "$base"; then
+		rm -f "$base"
 		log "WARNING: $SSHD_CONFIG already has a ForceCommand — sshd gate not wired;"
 		log "         layer 2 is left to profile.local alone"
 		return 0
+	fi
+	# Also first-wins. An earlier `exposeauthinfo no` leaves the gate unable to see
+	# keys, so every key login without a terminal is refused, EXEMPT_KEYS or not.
+	if grep -qi '^[[:space:]]*exposeauthinfo' "$base"; then
+		log "WARNING: $SSHD_CONFIG already sets ExposeAuthInfo; if it is 'no', EXEMPT_KEYS"
+		log "         cannot match and key logins without a terminal are all refused"
 	fi
 	tmp=/tmp/.mfa.sshd.$$
 	# Before the first Match block, if any: appended after one, the line would
@@ -372,6 +393,7 @@ patch_sshd() {
 	awk -v b="$MARK_BEGIN" -v e="$MARK_END" -v g="$GATE_SH" '
 	  function gate() {
 	     print b
+	     print "exposeauthinfo yes"
 	     print "forcecommand [ -x " g " ] && exec " g "; [ -n \"$SSH_ORIGINAL_COMMAND\" ] && exec \"$SHELL\" -c \"$SSH_ORIGINAL_COMMAND\"; exec \"$SHELL\" -l"
 	     print e
 	     done = 1
@@ -379,7 +401,8 @@ patch_sshd() {
 	  tolower($1) == "match" && !done { gate() }
 	  { print }
 	  END { if (!done) gate() }
-	' "$SSHD_CONFIG" > "$tmp" || { rm -f "$tmp"; log "WARNING: cannot patch $SSHD_CONFIG"; return 0; }
+	' "$base" > "$tmp" || { rm -f "$tmp" "$base"; log "WARNING: cannot patch $SSHD_CONFIG"; return 0; }
+	rm -f "$base"
 	# A config sshd rejects locks out every SSH login. Prove it parses first.
 	if ! "$SSHD" -t -f "$tmp" >/dev/null 2>&1; then
 		rm -f "$tmp"
@@ -389,6 +412,28 @@ patch_sshd() {
 	cat "$tmp" > "$SSHD_CONFIG" || { rm -f "$tmp"; log "WARNING: cannot write $SSHD_CONFIG"; return 0; }
 	rm -f "$tmp"
 	log "sshd: gate added to $SSHD_CONFIG"
+}
+
+# Every authorized key on the host, marked with whether EXEMPT_KEYS lets it run
+# commands without a terminal. Reads the applied config, as the gate does.
+list_keys() {
+	keygen=/usr/lib/vmware/openssh/bin/ssh-keygen
+	exempt_keys=$(sed -n 's/^EXEMPT_KEYS=//p' "$CONF" 2>/dev/null | sed 's/"//g' | sed -n '1p')
+	found=0
+	for f in /etc/ssh/keys-*/authorized_keys; do
+		[ -s "$f" ] || continue
+		user=${f#/etc/ssh/keys-}; user=${user%/authorized_keys}
+		"$keygen" -lf "$f" 2>/dev/null | while read -r bits fp rest; do
+			case ",$exempt_keys," in
+			*",$fp,"*) mark="exempt" ;;
+			*) mark="code required" ;;
+			esac
+			echo "      $user  $fp  $rest  [$mark]"
+		done
+		found=1
+	done
+	[ "$found" = "1" ] || echo "      (none)"
+	return 0
 }
 
 install_boot_hook() {
@@ -523,8 +568,13 @@ echo "  Web UI / vSphere API is NOT second-factored (no prompt channel exists,"
 echo "  and hostd cannot load the module). Those logins are allowed on password"
 echo "  alone, including for accounts that are not enrolled."
 echo
-echo "  Known gap: pubkey 'ssh host \"cmd\"' without a terminal, scp and sftp"
-echo "  are NOT covered."
+echo "  Key logins without a terminal ('ssh host cmd', scp, sftp) cannot be"
+echo "  asked for a code, so they are refused unless the key is in EXEMPT_KEYS."
+echo "  Keys allowed on this host, and their fingerprints:"
+list_keys
+echo "  To allow one: add 'EXEMPT_KEYS=SHA256:...' to the config below, then run"
+echo "  'install.sh --boot'. Do this now for your break-glass key: the emergency"
+echo "  disarm in the runbook runs over exactly that channel."
 echo
 echo "  Verify now, from a SECOND session, before closing this one:"
 echo "      ssh root@<host>            # expect a Verification code: prompt"

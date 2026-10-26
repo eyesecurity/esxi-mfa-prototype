@@ -67,11 +67,14 @@ On the **host**:
   esxcli system syslog config set --loghost='tcp://<your-syslog-host>:514'
   esxcli system syslog reload
   ```
-- **Working public-key SSH for `root`.** This is your emergency channel, because
-  public-key non-interactive SSH is the one path MFA does not cover:
+- **Working public-key SSH for `root`.** This becomes your emergency channel. Once
+  MFA is installed, a key login without a terminal cannot be asked for a code and is
+  refused, unless the key is listed in `EXEMPT_KEYS` — which you do for this key in
+  [Step 6](#step-6--verify-from-a-second-session):
 
   ```sh
   ssh -i <key> root@<esxi-host> 'echo ok'      # must print ok
+  ssh-keygen -lf <key>.pub                     # note its SHA256:... fingerprint
   ```
 
   Confirm this *before* you enforce anything. Without it, your only ways back in are
@@ -363,7 +366,8 @@ ssh -i <key> root@<esxi-host>
 
 # Ctrl+C at that prompt — expect "MFA interrupted — closing session."
 
-# public-key one-shot — expect NO prompt (the documented gap, and your escape hatch)
+# public-key one-shot, key not yet in EXEMPT_KEYS — expect it refused:
+#   MFA: a key login without a terminal needs a key listed in EXEMPT_KEYS.
 ssh -i <key> root@<esxi-host> 'echo ok'
 
 # the Web UI — expect unchanged, password-only
@@ -372,6 +376,46 @@ ssh -i <key> root@<esxi-host> 'echo ok'
 
 And check the console/DCUI if you can reach it. It traverses the same PAM stack, so
 it will prompt too — that is the behaviour that makes lockout serious.
+
+### Allow your emergency key
+
+A key login with no terminal — `ssh host 'cmd'`, `scp`, `sftp` — has nowhere to ask
+for a code, so it is refused unless the key's fingerprint is in `EXEMPT_KEYS`. List
+the key you checked in [Step 0](#step-0--before-you-touch-anything): the disarm in
+the runbook runs over exactly this channel. The installer's summary printed every
+authorized key with its fingerprint.
+
+```sh
+vi $(/opt/esximfa/bin/esximfa confpath)
+```
+
+```
+EXEMPT_KEYS=SHA256:nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8
+```
+
+```sh
+/opt/esximfa/bin/esximfa config-check
+/opt/esximfa/bin/install.sh --boot
+```
+
+Then, from your workstation:
+
+```sh
+ssh -i <key> root@<esxi-host> 'echo ok'      # now prints ok
+```
+
+Comma-separate several keys. Anyone holding a listed key has root with no code, so
+list automation keys and your break-glass key, and nothing else. Every key login
+without a terminal is logged, allowed or not:
+
+```
+esximfa: sshd gate: no-tty ALLOW exempt key=SHA256:nThbg6kX... user=root from=10.0.0.5 cmd=echo ok
+esximfa: sshd gate: no-tty DENY user=root from=10.0.0.9 key=SHA256:q2Lr0bWm... cmd=cat /etc/shadow
+```
+
+The fingerprint comes from sshd (`exposeauthinfo yes`, which the installer writes
+next to the gate), not from `authorized_keys`: a marker there would be planted
+along with the key.
 
 ---
 
@@ -496,6 +540,7 @@ duplicate keys and says which copy wins, and lists values that will be clamped.
 | `BYPASS_CODE_COUNT` | `10` | |
 | `THROTTLE_MAX_FAILS` | `10` | Wrong-code attempts before TOTP is throttled. Bypass codes stay usable while throttled, on purpose. |
 | `THROTTLE_WINDOW` | `900` | Seconds. |
+| `EXEMPT_KEYS` | *(none)* | SSH keys allowed to run commands with no terminal (`ssh host 'cmd'`, `scp`, `sftp`) — see [Step 6](#allow-your-emergency-key). Comma-separated `SHA256:` fingerprints as `ssh-keygen -lf` prints them. Any other character voids the whole list. A listed key is a complete bypass for whoever holds it. |
 | `EXEMPT_USERS` | `vpxuser,dcui` | Accounts exempt from **both** layers — see [Step 7](#step-7--create-a-break-glass-account). Account names only; anything else is rejected and the list falls back to the default. An exemption is a complete, permanent bypass for that account, on every path either layer covers. |
 | `ON_TAMPER` | `deny` | What to do when the store is not authenticated by the seed key. `deny` refuses logins; `allow` downgrades to a fail-open, for hosts where lockout is the greater risk. |
 | `ALLOW_PLAINTEXT_SEEDS` | `0` | Honour pre-sealing plaintext seeds. Off, because a plaintext entry needs no key to write. `esximfa migrate` is the upgrade path. |
