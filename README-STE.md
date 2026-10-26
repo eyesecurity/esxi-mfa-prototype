@@ -83,13 +83,16 @@ flowchart TD
     MARK --> SHELL1[Shell opens with no second prompt]
     NOPAM --> C{Interactive shell?}
     C -->|yes| L2[Layer 2: profile prompt asks for a code]
-    C -->|no: ssh host cmd, scp, sftp| GAP[No prompt. Accepted gap]
+    C -->|no: ssh host cmd, scp, sftp| KEYS{Key in EXEMPT_KEYS?}
+    KEYS -->|yes| RUN[Command runs, logged]
+    KEYS -->|no| REFUSE[Refused, logged]
     L2 -->|correct code| SHELL2[Shell opens]
     L2 -->|wrong code| CLOSE[Session closed]
 ```
 
 Key takeaway: layer 1 catches every password login. Layer 2 catches a public-key login
-that opens a shell. A public-key login that runs one command gets no prompt.
+that opens a shell. A public-key login that runs one command gets no prompt. It is
+refused, unless its key is listed in `EXEMPT_KEYS`.
 
 **Layer 1 is `pam_esximfa.so`.** It is the first rule of the `auth` stack in
 `/etc/pam.d/system-auth-tally`. It asks `Verification code:` through the PAM
@@ -131,7 +134,7 @@ account from both layers.
 | Password SSH, and keyboard-interactive | **Yes.** Layer 1. |
 | Physical console and DCUI | **Yes.** Layer 1. |
 | Public-key SSH with an interactive shell | **Yes.** Layer 2. |
-| Public-key `ssh host 'cmd'`, `scp`, `sftp` | **No.** Accepted gap. Also your emergency channel. |
+| Public-key `ssh host 'cmd'`, `scp`, `sftp` | **Refused.** Only a key in `EXEMPT_KEYS` can do this, with no code. |
 | Web UI and vSphere API | **No.** There is no prompt channel, and hostd cannot load the module. |
 
 If an account is not enrolled, SSH and the console refuse it. The Web UI admits it. This
@@ -159,7 +162,7 @@ passes 5 of 5.
 | Password SSH, wrong code | 3 retries, then denied. |
 | Public-key interactive, correct code | Layer 2 prompts. The session opens. |
 | Public-key interactive, wrong code | The session closes. |
-| Public-key `ssh host 'cmd'` | Succeeds. The accepted gap, unchanged. |
+| Public-key `ssh host 'cmd'`, `ssh -T`, `scp`, `sftp` | Refused and logged, unless the key is in `EXEMPT_KEYS`. With the key listed, all four work. `ssh -t` still asks for a code. |
 
 We also checked these by hand:
 
@@ -198,10 +201,13 @@ We state these plainly. The failure modes matter more than the feature.
   only proves that `root` can verify a code. The intended fix is
   `exempt_uid_above=10000`. See
   [the design doc](docs/esxi-mfa-design.md#domain-ad-users-are-blocked-if-unenrolled).
-- **Public-key `ssh host 'cmd'`, `scp` and `sftp` bypass both layers.** We accept
-  this on purpose. To close it, you must deny public-key auth at the `account` phase.
-  That breaks key-based automation. This gap is also your emergency channel. Use it to
-  disarm MFA when something goes wrong.
+- **A key in `EXEMPT_KEYS` runs commands with no code.** `ssh host 'cmd'`, `scp` and
+  `sftp` have no terminal, so the host cannot ask for a code. A key login of this type
+  is refused, unless the key's fingerprint is in `EXEMPT_KEYS`. A listed key is a
+  full bypass. List only automation keys and your break-glass key. The host logs each
+  of these sessions. When the sshd gate is missing, unlisted keys get through again.
+  This occurs under secure boot, and after ESXi rebuilds `sshd_config`, until the
+  gate is added again.
 - **The Web UI and the vSphere API use only a password.** This is also true for
   accounts that are not enrolled. To close it, you need a *signed* VIB that installs
   into `/lib/security`.

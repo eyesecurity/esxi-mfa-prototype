@@ -39,7 +39,10 @@ ssh -i <key> root@<esxi> 'echo ok'      # must print ok
 ```
 
 That command form is your emergency channel — see [§4.1](#41-disarm-over-ssh-30-seconds).
-Without it you are relying on bypass codes or a snapshot revert.
+Once MFA is installed it works only for a key listed in `EXEMPT_KEYS`, so note the
+key's fingerprint now (`ssh-keygen -lf <key>.pub`) and list it at install time —
+[§1.6](#16-emergency-and-automation-keys--exempt_keys). Without it you are relying
+on bypass codes or a snapshot revert.
 
 **Arrange a second, independent route to that channel** before you need it — a jump
 host on the management network, reached without whatever VPN or tunnel your
@@ -110,6 +113,10 @@ ssh root@<esxi>                 # expect: Verification code:  then Password:
 
 Expect `key: /vmfs/volumes/OSDATA-<uuid>/esxi-mfa/seed.key (ok)` and `sealed` in the
 SEED column. Then back the key up — see [§2.5](#25-the-seed-key--back-it-up-now).
+
+```sh
+ssh -i <key> root@<esxi> 'echo ok'   # refused until the key is in EXEMPT_KEYS (§1.6)
+```
 
 ---
 
@@ -224,6 +231,48 @@ not applied yet changes neither of them — which is the property that makes the
 lists impossible to desynchronise, and what `config-check` reports on.
 
 ---
+
+## 1.6 Emergency and automation keys — `EXEMPT_KEYS`
+
+A key login with no terminal — `ssh host 'cmd'`, `scp`, `sftp`, Ansible and most
+other automation — cannot be asked for a code. The sshd gate refuses it unless the
+key's fingerprint is in `EXEMPT_KEYS`. Password logins of that kind are not
+affected: layer 1 has already asked for their code.
+
+```sh
+vi $(esximfa confpath)
+```
+
+```
+EXEMPT_KEYS=SHA256:<emergency key>,SHA256:<automation key>
+```
+
+```sh
+/opt/esximfa/bin/esximfa config-check
+/opt/esximfa/bin/install.sh --boot
+ssh -i <key> root@<esxi> 'echo ok'    # must print ok
+```
+
+`install.sh` lists every authorized key with its fingerprint and whether it is
+exempt. Fingerprints are the `SHA256:` form `ssh-keygen -lf` prints; any character
+outside that form voids the whole list (`config-check` says so), and only the first
+`EXEMPT_KEYS=` line is read.
+
+What it costs: a listed key is root with no second factor, on every channel without
+a terminal. Treat it like the break-glass password — one emergency key, kept
+off-host, plus the automation keys you cannot do without. A key with a terminal
+(`ssh -t`, or a shell) is still asked for a code, listed or not.
+
+Every key session without a terminal goes to syslog, allowed or refused:
+
+```
+esximfa: sshd gate: no-tty ALLOW exempt key=SHA256:... user=root from=<ip> cmd=...
+esximfa: sshd gate: no-tty DENY user=root from=<ip> key=SHA256:... cmd=...
+```
+
+A `DENY` from a key you do not recognise is a planted key. `key=unknown` means sshd
+did not report the key: something earlier in `sshd_config` sets
+`ExposeAuthInfo no`.
 
 ## 2. Day-to-day
 
@@ -424,8 +473,9 @@ lock you out.
 
 ### 4.1 Disarm over SSH (~30 seconds)
 
-**Neither MFA layer covers public-key non-interactive SSH.** That accepted gap is
-your emergency channel:
+**A key in `EXEMPT_KEYS` runs commands with no code** — see
+[§1.6](#16-emergency-and-automation-keys--exempt_keys). That is your emergency
+channel, and it only works if you listed the key *before* the emergency:
 
 ```sh
 ssh -i <key> root@<esxi> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally"
@@ -437,7 +487,8 @@ Two things that will trip you up:
 
 - **Use the `ssh host 'cmd'` form, without `-t`.** An interactive `ssh root@<esxi>`,
   or any session with a terminal, triggers layer 2 and will ask you for a code. The
-  one-shot command form does not.
+  one-shot command form does not — for a listed key. An unlisted key is refused with
+  `MFA: a key login without a terminal needs a key listed in EXEMPT_KEYS.`
 - **That disarms it only until the next boot.** The boot hook re-applies the PAM
   line. For a durable disarm, also remove the hook and persist:
 
@@ -530,7 +581,7 @@ and *tested* before you enforce anything.
 # install
 esxcli software vib install -v /tmp/<file>.vib && /opt/esximfa/bin/install.sh
 
-# PANIC: disarm now, from anywhere with the root key
+# PANIC: disarm now, from anywhere with the root key listed in EXEMPT_KEYS
 ssh -i <key> root@<esxi> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally"
 
 # PANIC: durable disarm

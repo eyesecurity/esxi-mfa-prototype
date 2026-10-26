@@ -45,6 +45,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import struct
 import sys
@@ -109,10 +110,10 @@ CONF_CHOICES = {
     "ON_TAMPER": ("deny", "allow"),
 }
 
-# Read by install.sh with sed, not by load_conf — so load_conf treats them as
-# unknown and skips them. config-check needs the union, or it would report a
-# correctly-spelled EXEMPT_USERS as an unknown setting.
-INSTALLER_KEYS = ("EXEMPT_USERS",)
+# Read by install.sh and mfa-gate.sh with sed, not by load_conf — so load_conf
+# treats them as unknown and skips them. config-check needs the union, or it would
+# report a correctly-spelled EXEMPT_USERS as an unknown setting.
+INSTALLER_KEYS = ("EXEMPT_USERS", "EXEMPT_KEYS")
 
 # The fallback exempt list, used by install.sh's patch_pam and by layer 2 when
 # EXEMPT_USERS is absent or fails validation. Both layers now derive their list from
@@ -128,6 +129,10 @@ PAM_FILE = "/etc/pam.d/system-auth-tally"
 
 _NAME_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ"
                   "abcdefghijklmnopqrstuvwxyz0123456789_.,-")
+# EXEMPT_KEYS: the charset mfa-gate.sh accepts, and one well-formed entry.
+_KEY_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                 "abcdefghijklmnopqrstuvwxyz0123456789+/:,")
+_KEY_FP = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
 
 
 class TamperError(Exception):
@@ -1323,6 +1328,24 @@ def cmd_config_check(args):
             report("ERROR", "%s=%r is not one of %s, so the default %r is used "
                             "instead." % (key, value, "|".join(CONF_CHOICES[key]),
                                           DEFAULTS[key]))
+
+    # mfa-gate.sh rejects the whole value on any character outside this set, and
+    # then compares entries verbatim against `ssh-keygen -lf` output — so a
+    # malformed entry is not an error there, it just never matches.
+    keys = values.get("EXEMPT_KEYS")
+    if keys:
+        bad = sorted({c for c in keys if c not in _KEY_CHARS})
+        if bad:
+            report("ERROR", "EXEMPT_KEYS contains %s, so mfa-gate.sh ignores the "
+                            "whole value and every key login without a terminal "
+                            "is refused." % ", ".join(repr(c) for c in bad))
+        else:
+            for fp in (k for k in keys.split(",") if k):
+                if not _KEY_FP.match(fp):
+                    report("WARN", "EXEMPT_KEYS entry %r is not a SHA256 "
+                                   "fingerprint as printed by `ssh-keygen -lf` "
+                                   "(SHA256: and 43 characters), so it matches "
+                                   "no key." % fp)
 
     exempt = values.get("EXEMPT_USERS")
     if exempt is None:

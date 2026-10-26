@@ -22,8 +22,12 @@ hardcoded, since it resolves to OSDATA or the /bootbank fallback. Both are fetch
 over the same `ssh host 'cmd'` channel this harness already relies on, and the real
 helper is imported to do the unsealing rather than reimplementing it here.
 
+That channel has no terminal, so ESXI_KEY must be listed in EXEMPT_KEYS on the
+host. ESXI_OTHER_KEY, if given, is a second root key that is NOT listed, to show
+that one is refused on the same channel.
+
 Usage:  ESXI_HOST=<host> ESXI_KEY=<root-ssh-key> ESXI_ROOTPW=<password> \
-            python3 test_login_matrix.py
+            [ESXI_OTHER_KEY=<unlisted-root-key>] python3 test_login_matrix.py
 
 It logs in for real, repeatedly, as root. Point it at a host you can afford to
 lock out.
@@ -56,6 +60,7 @@ def _env(name, default=None):
 ESXI = _env("ESXI_HOST")
 KEY = _env("ESXI_KEY")
 PW = _env("ESXI_ROOTPW")
+OTHER_KEY = os.environ.get("ESXI_OTHER_KEY")
 STORE = _env("ESXI_STORE", "/vmfs/volumes/datastore1/esxi-mfa/store.json")
 HELPER = "/opt/esximfa/bin/esximfa"
 SSH_BASE = ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
@@ -239,10 +244,16 @@ drive("pubkey interactive, wrong code -> session closed",
       lambda: "000000", False, post_login="echo MARKER_IN; exit", timeout=45)
 
 print()
-print("=== accepted gap: pubkey non-interactive is NOT covered ===")
-drive("pubkey ssh host 'cmd' (expected to succeed)",
+print("=== pubkey without a terminal: EXEMPT_KEYS only ===")
+drive("pubkey ssh host 'cmd', key in EXEMPT_KEYS",
       ["ssh", "-i", KEY] + SSH_BASE + ["root@" + ESXI, CMD],
       lambda: "000000", True, timeout=30)
+if OTHER_KEY:
+    drive("pubkey ssh host 'cmd', key not listed -> refused",
+          ["ssh", "-i", OTHER_KEY] + SSH_BASE + ["root@" + ESXI, CMD],
+          lambda: "000000", False, timeout=30)
+else:
+    print("  (ESXI_OTHER_KEY not set: the refusal of an unlisted key is not tested)")
 
 print()
 print("passed %d/%d" % (sum(results), len(results)))

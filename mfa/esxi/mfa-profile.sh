@@ -11,9 +11,9 @@
 # It fires only when ESXI_MFA_PASSED is absent, so a password login that already
 # satisfied layer 1 is not asked twice.
 #
-# KNOWN AND ACCEPTED GAP: this only runs for interactive *login* shells.
-# `ssh host 'cmd'`, scp and sftp with a planted key are not covered. Closing that
-# would mean denying pubkey outright at the account phase.
+# This only runs for interactive *login* shells. `ssh host 'cmd'`, scp and sftp
+# with a key never reach it; mfa-gate.sh refuses those unless the key is in
+# EXEMPT_KEYS.
 #
 # Sourced, not executed — so it must not `exit` on the success path, and it must
 # leave no stray variables or functions behind in the user's shell, except the two
@@ -94,9 +94,8 @@ _esximfa_check() {
 	fi
 
 	# Non-interactive shell, or no terminal to prompt on: nothing we can do here.
-	# Do NOT fail closed — a shell with no tty is the accepted gap, and denying it
-	# would break every automated path without actually adding security (the
-	# attacker simply uses `ssh host 'cmd'`, which never sources this file).
+	# Do NOT fail closed — a session with no tty is mfa-gate.sh's to judge
+	# (EXEMPT_KEYS), and `ssh host 'cmd'` never sources this file anyway.
 	# mfa-gate.sh sources this from a non-interactive shell on purpose, with a
 	# terminal; only the tty test applies there.
 	if [ "${_esximfa_gate:-}" != "1" ]; then

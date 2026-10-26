@@ -82,6 +82,49 @@ back to sshd's own behaviour if `mfa-gate.sh` is missing, so a removed VIB canno
 make every SSH login fail. The profile hook stays: it is the only Layer 2 on the
 console, and the fallback on SSH while the gate is missing.
 
+### Key logins without a terminal
+
+`ssh host 'cmd'`, `ssh -T`, `scp` and `sftp` have no terminal, so there is nothing
+to ask a code on. With a password they have passed layer 1. With a key they used to
+pass the gate untouched, which left a planted key a root command channel — and a
+file channel to the store and the key — with no code at all. That was documented
+as an accepted gap, on the grounds that closing it meant denying public-key auth at
+the `account` phase and breaking all key-based automation.
+
+The gate makes a narrower cut. A key session without a terminal is refused unless
+the account is in `EXEMPT_USERS` or the key's fingerprint is in `EXEMPT_KEYS`, and
+every such session, allowed or not, is logged with the user, source address, key and
+command. Automation keeps working for the keys listed; a planted key does not.
+
+The gate has to know which key was used, and the client must not be able to say.
+`exposeauthinfo yes` — written in the same `sshd_config` stanza as the ForceCommand —
+has sshd hand the gate a file naming the authentication methods and the public
+key(s) used (`$SSH_USER_AUTH`), and the gate fingerprints those with ESXi's own
+`ssh-keygen`. The obvious alternative, a marker on the key's line in
+`authorized_keys` (`environment=`, a comment, `command=`), was rejected: whoever can
+plant a key writes the marker on the same line. `EXEMPT_KEYS` sits in the config on
+OSDATA with `EXEMPT_USERS`, for the reasons in
+[The config is not on the datastore either](#the-config-is-not-on-the-datastore-either).
+
+Sessions with no `publickey` entry are let through and logged. A password login
+normally arrives with `ESXI_MFA_PASSED` and never reaches this check. It reaches it
+when layer 1 is disarmed or in `optional` mode, and refusing it there would turn the
+documented disarm into a lockout of password `scp`.
+
+Measured on 8.0U3: unlisted key refused on `ssh host 'cmd'`, `ssh -T`, `scp` and
+`sftp` (modern `scp` runs over the sftp subsystem, and is logged as `sftp-server`);
+listed key allowed on all four; either key still asked for a code with a terminal; a
+0.1.x stanza upgraded in place by `install.sh --sshd`. The first build used `tr`,
+which ESXi's busybox does not have, and so matched no listed key at all — the
+off-host test now offers only the applets ESXi ships.
+
+What it does not cover: while the gate is missing from `sshd_config`, the old gap is
+back, as the ForceCommand line is what runs the check. Measured: after
+`esxcli system ssh server config set`, an unlisted key ran `ssh host 'cmd'` again,
+until the next interactive login re-added the gate. A listed key is a complete
+bypass, by design. And a key restricted with `command=` in `authorized_keys` is
+overridden by the ForceCommand already: the gate runs the client's command instead.
+
 ### The gating flag must come from `pam_putenv`, not `pam_env`
 
 This is the single most dangerous detail in the design, and it is easy to get wrong.
@@ -115,11 +158,11 @@ Web UI or as root by password, drop a payload by scp/sftp, and execute it to enc
 | Log in as root, stolen password, Web UI | **no — allowed by policy** | The Web UI grants no shell and cannot render a prompt; denying it was judged too disruptive. See [Web UI](#the-web-ui-is-deliberately-not-second-factored) |
 | Log in with a planted SSH key, interactive | **yes** | Layer 2 sshd gate |
 | Log in with a planted SSH key, `ssh -t host 'cmd'` | **yes** | Layer 2 sshd gate — it prompts whenever there is a terminal |
-| Log in with a planted SSH key, `ssh host 'cmd'` | **no — accepted gap** | no terminal to prompt on; documented and accepted |
+| Log in with a planted SSH key, `ssh host 'cmd'` | **yes** | Layer 2 sshd gate refuses it: no terminal to prompt on, and the key is not in `EXEMPT_KEYS` |
 | Add a backdoor account | **partly** | unenrolled accounts are denied on SSH and console; **not** on the Web UI |
 | Log in with a backdoor account | **SSH/console yes, Web UI no** | the module never runs in hostd, so it cannot refuse there |
 | scp/sftp the payload (password auth) | **yes** | Layer 1 |
-| scp/sftp the payload (planted key) | **no** | same gap as `ssh host 'cmd'` |
+| scp/sftp the payload (planted key) | **yes** | same refusal as `ssh host 'cmd'` |
 | Execute the payload | **already blocked by ESXi** | see below |
 
 ### The execution step is not MFA's job
@@ -193,7 +236,7 @@ through several paths that never involve a host shell at all:
 | Host Client datastore browser, and `https://<host>/folder/esxi-mfa/store.json?dsName=<ds>` | hostd serves datastore files **as root**. And by design the Web UI is password-only — the module never loads in hostd, so nothing is second-factored there. |
 | Another host in the cluster | The store is per-host; a VMFS LUN usually is not. Root on any member host reads it. |
 | The storage underneath | VMFS is not encrypted. A mis-zoned FC LUN, iSCSI without mutual CHAP, an NFS export on a flat storage network, or an array admin all read it offline. |
-| Pubkey `scp`/`sftp` | Already an accepted gap for logins — it is also a file-read channel. |
+| Pubkey `scp`/`sftp` with a key in `EXEMPT_KEYS` | No code by design — it is also a file-read channel. Unlisted keys are refused. |
 | Datastore backups, and VM snapshots/reverts | Carry the seeds, and roll back spent-bypass state with them. |
 | The backing VMDK, where ESXi is nested or virtualised | Root on the *hypervisor* reads the datastore offline, without authenticating to ESXi at all. |
 
@@ -412,9 +455,14 @@ The exempt list is read from the canonical config in the key directory, never fr
 the datastore, and is validated as an account list before it is written into the PAM
 line — see [The config is not on the datastore either](#the-config-is-not-on-the-datastore-either).
 Note also that an exempt account is exempt from layer 1 on *every* path layer 1
-covers, including `ssh host 'cmd'` and `scp`, where layer 2 never runs. Exempting an
+covers, including `ssh host 'cmd'` and `scp`, where no code can be asked — and the
+sshd gate lets that account's key logins without a terminal through as well. Exempting an
 account is granting a permanent, complete bypass; that is what a break-glass account
 is for, and why it should be the only one.
+
+Keys are exempted separately, by fingerprint in `EXEMPT_KEYS`, and only for
+sessions without a terminal: a listed key with a terminal is still asked for a code.
+See [Key logins without a terminal](#key-logins-without-a-terminal).
 
 Exempting the **console** was also considered and rejected. PAM cannot distinguish a
 physically-attended console from an iLO/iDRAC/IPMI virtual console — both present as
@@ -473,7 +521,7 @@ Measured on the test host with the module wired `requisite`
 | password SSH, wrong code | 3 retries, then denied |
 | pubkey interactive, correct code | layer 2 prompts, session opens |
 | pubkey interactive, wrong code | session closed |
-| pubkey `ssh host 'cmd'` | succeeds — the accepted gap, unchanged |
+| pubkey `ssh host 'cmd'`, `ssh -T`, `scp`, `sftp` | refused, and logged, unless the key is in `EXEMPT_KEYS`; with it listed all four work, and `ssh -t` still asks for a code |
 
 Additionally verified by hand:
 
@@ -667,16 +715,17 @@ domain-joined, and the safety gate should cover more than `root`.
 
 ## Known gaps, stated plainly
 
-- `ssh host 'cmd'` and `scp`/`sftp` with a **planted key** bypass both layers.
-  Accepted deliberately. Closing it means denying pubkey at the `account` phase,
-  which breaks key-based automation.
+- A key in `EXEMPT_KEYS` runs `ssh host 'cmd'`, `scp` and `sftp` with no code, by
+  design. Unlisted keys are refused only while the sshd gate is in `sshd_config`:
+  under secure boot, or after ESXi rebuilds the file and before the gate is
+  re-added, a **planted key** has the old bypass back.
 - Secrets live on the host: root can read seeds and forge codes. MFA defends against
   stolen credentials, not an already-rooted host.
 - **Datastore write access is a denial of service.** The store is authenticated, so
   it can no longer be forged — but it can be corrupted, and that refuses SSH and
   console logins until an operator intervenes (`ON_TAMPER=allow` trades this back
   for a fail-open). Recovery does not go through the store: break-glass account,
-  public-key `ssh host 'cmd'`, or deleting the PAM line.
+  `ssh host 'cmd'` with a key in `EXEMPT_KEYS`, or deleting the PAM line.
 - An attacker who can delete the **key** as well as write the store gets a
   fail-open, because "no key" has to remain "cannot verify" rather than "invalid".
   That needs access beyond the datastore — which is why the key is on OSDATA.

@@ -79,8 +79,10 @@ for what sealing does and does not buy.
 
 **Accepted gaps**
 
-- pubkey `ssh host 'cmd'` without a terminal, `scp` and `sftp` are not covered — and being a file-read
-  channel, that also reaches both the store and the key.
+- pubkey `ssh host 'cmd'` without a terminal, `scp` and `sftp` cannot be asked for a
+  code. They are refused unless the key is in `EXEMPT_KEYS`; a listed key is a
+  complete bypass, including a file-read channel to the store and the key. Every
+  such session is logged.
 - **The Web UI / vSphere API is password-only.** No prompt channel exists there, and
   hostd cannot load the module, so the PAM line uses
   `[success=ok module_unknown=ignore default=bad]` to keep those logins working.
