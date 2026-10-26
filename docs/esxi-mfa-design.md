@@ -685,12 +685,15 @@ domain-joined, and the safety gate should cover more than `root`.
   boot re-apply does not happen.
 - `esxcli system ssh server config set` rewrites `sshd_config` and drops the gate
   until the next boot or `install.sh --boot`. Until then only the profile hook
-  guards public-key shells, and a timed Ctrl+C skips it. `mfa-profile.sh` warns
-  in login shells, and logs to syslog, after a code is accepted and after every
-  `esxcli`. It cannot check after every command: ESXi's ash has no
-  `PROMPT_COMMAND`, no `DEBUG` trap, and does not expand `PS1` (measured on
-  8.0U3). The warning never shows before the code, so it cannot tell an attacker
-  that the window is open.
+  guards public-key shells, and a timed Ctrl+C skips it. `mfa-profile.sh`
+  re-adds the gate (`install.sh --sshd`) in login shells after a code is
+  accepted and after every `esxcli`, and warns, with a syslog entry, if it
+  cannot. `--sshd` touches only the gate: `--boot` would also put an unapplied
+  `EXEMPT_USERS` edit into force. It cannot check after every command: ESXi's
+  ash has no `PROMPT_COMMAND`, no `DEBUG` trap, and does not expand `PS1`
+  (measured on 8.0U3). Nothing is shown before the code, so it cannot tell an
+  attacker that the window is open. A change made outside a shell (Host Client,
+  vCenter) stays until the next login, `esxcli`, or boot.
 - The Web UI / vSphere API is password-only, including for unenrolled accounts.
 - **Unenrolled domain (AD) users are denied on SSH and the console** while still
   being admitted to the Web UI — see the section above. Open, untested, unfixed.

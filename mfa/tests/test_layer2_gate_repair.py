@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Tests for the missing-gate warning in mfa-profile.sh. Needs python3 and busybox.
+"""Tests for the sshd gate repair in mfa-profile.sh. Needs python3 and busybox.
 
 The sshd gate lives in /etc/ssh/sshd_config, which ESXi's config store rebuilds
 on any `esxcli system ssh server config set`, dropping the gate. ESXi's ash has
-no per-command hook, so mfa-profile.sh checks at login and wraps esxcli. These
-tests pin down:
-  - no warning before a code is accepted (it would tell an attacker the
-    Ctrl+C window is open);
-  - a warning after login, and after any esxcli, while the gate is missing;
-  - silence while it is present;
+no per-command hook, so mfa-profile.sh checks at login and wraps esxcli, and
+re-adds the gate with `install.sh --sshd`. These tests pin down:
+  - nothing happens before a code is accepted (a message there would tell an
+    attacker the Ctrl+C window is open);
+  - after login, and after any esxcli, a missing gate is re-added;
+  - a warning only when that fails;
+  - silence while the gate is present;
   - the wrapper passes esxcli's arguments and exit status through unchanged.
 
-Usage:  python3 test_layer2_gate_warning.py
+Usage:  python3 test_layer2_gate_repair.py
 """
 
 import os
@@ -26,6 +27,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PROFILE = os.path.join(HERE, "..", "esxi", "mfa-profile.sh")
 BUSYBOX = shutil.which("busybox")
 WARNING = "MFA gate is missing"
+READDED = "the MFA gate was re-added"
+GATE = "# --- esxi-mfa begin (managed, do not edit) ---\nforcecommand ...\n# --- esxi-mfa end ---\n"
 
 results = []
 
@@ -36,35 +39,46 @@ def check(name, ok, detail=""):
                             "" if ok else "   <- " + str(detail)))
 
 
-def login(gate_present, typed, env_extra=None):
+def login(gate_present, typed, env_extra=None, readd_works=True):
+    """Returns (output before the first answer, whole output, install.sh calls)."""
     d = tempfile.mkdtemp(prefix="esximfa-gatewarn-")
     try:
         helper = os.path.join(d, "helper")
         with open(helper, "w") as fh:
             fh.write("#!/bin/sh\ncase \"$1\" in\nprobe) exit 0 ;;\n"
                      "verify) [ \"$3\" = 123456 ] && exit 0; exit 1 ;;\nesac\n")
+        sshd_config = os.path.join(d, "sshd_config")
+        calls = os.path.join(d, "install-calls")
+        # Stands in for esxcli: `ssh` in the arguments rebuilds sshd_config the
+        # way the config store does, without the gate.
         esxcli = os.path.join(d, "esxcli")
         with open(esxcli, "w") as fh:
-            fh.write("#!/bin/sh\necho \"ESXCLI-ARGS[$*]\"\nexit 7\n")
+            fh.write("#!/bin/sh\necho \"ESXCLI-ARGS[$*]\"\n"
+                     "case \"$*\" in *ssh*) echo 'usepam yes' > %s ;; esac\n"
+                     "exit 7\n" % sshd_config)
+        installer = os.path.join(d, "install.sh")
+        with open(installer, "w") as fh:
+            fh.write("#!/bin/sh\necho \"$*\" >> %s\n" % calls)
+            if readd_works:
+                fh.write("printf '%%s' '%s' >> %s\n" % (GATE, sshd_config))
         gate = os.path.join(d, "mfa-gate.sh")
         with open(gate, "w") as fh:
             fh.write("#!/bin/sh\n")
-        for f in (helper, esxcli, gate):
+        for f in (helper, esxcli, installer, gate):
             os.chmod(f, 0o755)
         conf = os.path.join(d, "esximfa.conf")
         with open(conf, "w") as fh:
             fh.write("EXEMPT_USERS=vpxuser,dcui\n")
-        sshd_config = os.path.join(d, "sshd_config")
         with open(sshd_config, "w") as fh:
             fh.write("usepam yes\n")
             if gate_present:
-                fh.write("# --- esxi-mfa begin (managed, do not edit) ---\n"
-                         "forcecommand ...\n# --- esxi-mfa end ---\n")
+                fh.write(GATE)
 
         script = open(PROFILE).read()
         for a, b in (("/opt/esximfa/bin/esximfa", helper),
                      ("/etc/esxi-mfa/esximfa.conf", conf),
                      ("/opt/esximfa/bin/mfa-gate.sh", gate),
+                     ("/opt/esximfa/bin/install.sh", installer),
                      ("/etc/ssh/sshd_config", sshd_config),
                      ("/bin/esxcli", esxcli)):
             assert a in script, a
@@ -115,7 +129,11 @@ def login(gate_present, typed, env_extra=None):
         except OSError:
             pass
         text = out.decode(errors="replace").replace("\r", "")
-        return (before or "").replace("\r", ""), text
+        try:
+            made = open(calls).read().split("\n")[:-1]
+        except OSError:
+            made = []
+        return (before or "").replace("\r", ""), text, made
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -128,36 +146,49 @@ PROMPT = b"Verification code:"
 GOOD = (PROMPT, b"123456\n")
 
 # =====================================================================
-print("=== gate missing ===")
+print("=== gate missing at login ===")
 
-before, text = login(False, [GOOD])
-check("no warning before the code is accepted", WARNING not in before, before[-200:])
-check("a warning once it is", WARNING in text, text[-200:])
-check("...that says how to put it back", "install.sh --boot" in text, text[-200:])
+before, text, calls = login(False, [GOOD])
+check("nothing before the code is accepted",
+      READDED not in before and WARNING not in before, before[-200:])
+check("re-added once it is", READDED in text and calls == ["--sshd"],
+      (calls, text[-200:]))
 
-before, text = login(False, [(PROMPT, b"000000\n"), (PROMPT, b"000000\n"),
-                             (PROMPT, b"000000\n")])
-check("no warning on a failed login", WARNING not in text, text[-200:])
+before, text, calls = login(False, [(PROMPT, b"000000\n"), (PROMPT, b"000000\n"),
+                                    (PROMPT, b"000000\n")])
+check("nothing on a failed login", READDED not in text and calls == [],
+      (calls, text[-200:]))
 
-before, text = login(False, [(PROMPT, b"\x03")])
-check("no warning on an interrupted login", WARNING not in text, text[-200:])
+before, text, calls = login(False, [(PROMPT, b"\x03")])
+check("nothing on an interrupted login", READDED not in text and calls == [],
+      (calls, text[-200:]))
 
-_, text = login(False, [], env_extra={"ESXI_MFA_PASSED": "1"})
-check("a warning on a gated or password login too", WARNING in text, text[-200:])
+_, text, calls = login(False, [], env_extra={"ESXI_MFA_PASSED": "1"})
+check("re-added on a gated or password login too",
+      READDED in text and calls == ["--sshd"], (calls, text[-200:]))
+
+_, text, calls = login(False, [GOOD], readd_works=False)
+check("a warning when the re-add fails", WARNING in text, text[-200:])
+check("...that says where to look", "install.sh --sshd" in text, text[-200:])
 
 # =====================================================================
 print("\n=== esxcli wrapper ===")
 
-_, text = login(True, [GOOD, (None, b"esxcli system ssh 'a b'; echo RC=$?\n")])
+_, text, calls = login(True, [GOOD, (None, b"esxcli system 'a b'; echo RC=$?\n")])
 check("esxcli gets its arguments unchanged",
-      "ESXCLI-ARGS[system ssh a b]" in text, text[-200:])
+      "ESXCLI-ARGS[system a b]" in text, text[-200:])
 check("...and its exit status comes back", "RC=7" in text, text[-200:])
-check("no warning while the gate is present", WARNING not in text, text[-200:])
+check("silent while the gate is present",
+      READDED not in text and WARNING not in text and calls == [],
+      (calls, text[-200:]))
 
-_, text = login(False, [GOOD, (None, b"clear; echo CUT; esxcli x\n")])
-after = text.split("CUT", 1)[-1]
-check("a warning after esxcli while the gate is missing",
-      WARNING in after, after[-200:])
+_, text, calls = login(True, [GOOD, (None, b"esxcli system ssh server config set\n")])
+check("an esxcli that drops the gate gets it re-added",
+      READDED in text and calls == ["--sshd"], (calls, text[-200:]))
+
+_, text, calls = login(True, [GOOD, (None, b"esxcli system ssh server config set\n")],
+                       readd_works=False)
+check("...or a warning if that fails", WARNING in text, text[-200:])
 
 # =====================================================================
 passed = sum(1 for _, ok, _ in results if ok)

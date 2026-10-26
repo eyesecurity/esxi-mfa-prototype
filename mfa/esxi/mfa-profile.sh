@@ -19,12 +19,14 @@
 # leave no stray variables or functions behind in the user's shell, except the two
 # below that exist to stay there.
 
-# Warn when the sshd gate is gone. It lives in /etc/ssh/sshd_config, which the
-# config store rebuilds on any `esxcli system ssh server config set` — dropping
-# the gate until the next boot, and leaving public-key shells guarded only by
-# this file, which a well-timed Ctrl+C skips. ESXi's ash has no PROMPT_COMMAND,
-# no DEBUG trap and does not expand PS1, so there is no hook after every command.
-# Next best: check at login, and wrap esxcli, the command that rebuilds the file.
+# Put the sshd gate back when it is gone. It lives in /etc/ssh/sshd_config, which
+# the config store rebuilds on any `esxcli system ssh server config set` —
+# dropping the gate until the next boot, and leaving public-key shells guarded
+# only by this file, which a well-timed Ctrl+C skips. ESXi's ash has no
+# PROMPT_COMMAND, no DEBUG trap and does not expand PS1, so there is no hook after
+# every command. Next best: check at login, and wrap esxcli, the command that
+# rebuilds the file. The shell is root (see the note on the exempt list below),
+# so it can re-add the gate itself; it warns only if that fails.
 # Interactive shells only — mfa-gate.sh sources this too, and scripts do not need
 # it. Placed above the ESXI_MFA_PASSED test, because a gated login sets that flag.
 case $- in
@@ -32,10 +34,16 @@ case $- in
 	if [ -x /opt/esximfa/bin/mfa-gate.sh ]; then
 		_esximfa_gate_check() {
 			grep -q "esxi-mfa begin" /etc/ssh/sshd_config 2>/dev/null && return 0
-			echo "WARNING: the MFA gate is missing from /etc/ssh/sshd_config — ESXi rebuilt it." >&2
-			echo "         Public-key SSH shells now rely on the profile prompt alone." >&2
-			echo "         Put it back:  /opt/esximfa/bin/install.sh --boot" >&2
-			logger -t esximfa -p auth.warning "sshd gate missing from sshd_config" 2>/dev/null
+			# --sshd, not --boot: re-adds the gate and touches nothing else.
+			/opt/esximfa/bin/install.sh --sshd >/dev/null 2>&1
+			if grep -q "esxi-mfa begin" /etc/ssh/sshd_config 2>/dev/null; then
+				echo "NOTE: ESXi rebuilt /etc/ssh/sshd_config; the MFA gate was re-added." >&2
+				return 0
+			fi
+			echo "WARNING: the MFA gate is missing from /etc/ssh/sshd_config, and could not be" >&2
+			echo "         re-added. Public-key SSH shells now rely on the profile prompt alone." >&2
+			echo "         See why:  /opt/esximfa/bin/install.sh --sshd" >&2
+			logger -t esximfa -p auth.warning "sshd gate missing from sshd_config, re-add failed" 2>/dev/null
 			return 0
 		}
 		esxcli() {
