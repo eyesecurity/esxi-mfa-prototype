@@ -34,15 +34,14 @@ Microsoft Authenticator. ESXi ships no MFA of its own for host logins.
 
 ## Why it exists
 
-The ransomware pattern on ESXi is consistent: reset a root password, add a backdoor
-account or plant an SSH key, log in as root, drop a payload, encrypt `/vmfs/volumes`.
-A stolen or planted credential is the crucial step, and it is the one a second
-factor removes.
+The ransomware pattern on ESXi is consistent: reset a root password, log in as root,
+drop a payload, encrypt `/vmfs/volumes`. A stolen or planted credential is the crucial
+step, and it is the one a second factor removes.
 
 ## How it works
 
 ESXi's login machinery has exactly one writable hook point that every login passes
-through, plus a shell-profile hook. Both are needed, because neither alone is enough.
+through, plus a shell-profile hook. Both are needed.
 
 ```
                      ┌─ password / keyboard-interactive ─→ LAYER 1  pam_esximfa.so
