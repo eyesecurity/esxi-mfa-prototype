@@ -366,7 +366,8 @@ Bypass codes still work while the key is missing — they are hashed independent
 /opt/esximfa/bin/uninstall.sh
 ```
 
-Removes the PAM line, the `profile.local` stanza, the boot hook and `/etc/esxi-mfa/`,
+Removes the sshd `ForceCommand`, the PAM line, the `profile.local` stanza, the boot
+hook and `/etc/esxi-mfa/`,
 then runs `auto-backup.sh`. It removes only its own lines, so any other tool's hooks
 in the same PAM file survive.
 Enrolment secrets on the datastore are kept — and so is the seed key on OSDATA,
@@ -434,15 +435,16 @@ Effective on the next login, no reboot, no service restart.
 
 Two things that will trip you up:
 
-- **Use the `ssh host 'cmd'` form.** An interactive `ssh root@<esxi>` triggers
-  layer 2 (the profile prompt) and will ask you for a code. The one-shot command
-  form does not.
+- **Use the `ssh host 'cmd'` form, without `-t`.** An interactive `ssh root@<esxi>`,
+  or any session with a terminal, triggers layer 2 and will ask you for a code. The
+  one-shot command form does not.
 - **That disarms it only until the next boot.** The boot hook re-applies the PAM
   line. For a durable disarm, also remove the hook and persist:
 
 ```sh
 ssh -i <key> root@<esxi> "sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/rc.local.d/local.sh; \
                           sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/profile.local; \
+                          sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/ssh/sshd_config; \
                           /sbin/auto-backup.sh"
 ```
 
