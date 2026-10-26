@@ -38,7 +38,7 @@
  * cover. Do not add setcred behaviour here.
  * ---------------------------------------------------------------------------
  *
- * Verification is delegated to /opt/eyemfa/bin/esximfa so the TOTP implementation
+ * Verification is delegated to /opt/esximfa/bin/esximfa so the TOTP implementation
  * lives in one place rather than being written twice. Its exit codes are the
  * contract:
  *      0 accepted   1 rejected   2 not enrolled   3 internal error
@@ -73,8 +73,8 @@
 #include <syslog.h>
 #include <unistd.h>
 
-#define HELPER      "/opt/eyemfa/bin/esximfa"
-#define FLAG_ENV    "EYE_MFA_PASSED=1"
+#define HELPER      "/opt/esximfa/bin/esximfa"
+#define FLAG_ENV    "ESXI_MFA_PASSED=1"
 #define MAX_CODE    64
 #define PROMPT      "Verification code: "
 
@@ -83,7 +83,6 @@
 #define HELPER_REJECT    1
 #define HELPER_NOENROLL  2
 #define HELPER_ERROR     3
-#define HELPER_TAMPER    4
 #define HELPER_TAMPER    4
 
 struct opts {
@@ -348,12 +347,6 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
         if (rc == HELPER_OK) {
             verdict = PAM_SUCCESS;
             break;
-        }
-        if (rc == HELPER_TAMPER) {
-            syslog(LOG_AUTH | LOG_CRIT,
-                   "pam_esximfa: DENY store not authenticated mid-verify user=%s "
-                   "svc=%s", user, svc ? svc : "?");
-            return PAM_AUTH_ERR;
         }
         if (rc == HELPER_TAMPER) {
             syslog(LOG_AUTH | LOG_CRIT,

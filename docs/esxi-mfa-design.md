@@ -40,7 +40,7 @@ Hence two layers.
 
 ```
                      ┌─ password / keyboard-interactive ─→ LAYER 1  pam_esximfa.so
-  login attempt ─────┤                                      prompts, sets EYE_MFA_PASSED
+  login attempt ─────┤                                      prompts, sets ESXI_MFA_PASSED
                      └─ publickey ──────────────────────→ (auth stack skipped)
                                                               │
                                        interactive login shell ↓
@@ -51,10 +51,10 @@ Hence two layers.
 **Layer 1 — `pam_esximfa.so`**, first rule of the `auth` stack in
 `/etc/pam.d/system-auth-tally` (the only writable node every login traverses).
 Prompts `Verification code:` through the PAM conversation, verifies TOTP or a bypass
-code, and on success calls `pam_putenv("EYE_MFA_PASSED=1")`.
+code, and on success calls `pam_putenv("ESXI_MFA_PASSED=1")`.
 
 **Layer 2 — profile prompt**, invoked from `/etc/profile.local`. Fires only when
-`EYE_MFA_PASSED` is absent, so a password login that already satisfied Layer 1 is
+`ESXI_MFA_PASSED` is absent, so a password login that already satisfied Layer 1 is
 not asked twice. This is what closes the public-key hole for interactive sessions.
 
 ### The gating flag must come from `pam_putenv`, not `pam_env`
@@ -133,12 +133,12 @@ itself needs only stdlib (`hmac`, `hashlib`, `base64`, `struct`).
 `/etc` is a ramdisk and is rebuilt on every boot, so nothing durable lives there.
 
 ```
-/vmfs/volumes/<datastore>/eye-mfa/     durable: sealed seeds, bypass hashes, replay state,
+/vmfs/volumes/<datastore>/esxi-mfa/     durable: sealed seeds, bypass hashes, replay state,
                                        authenticated by a subkey of the seed key
-/vmfs/volumes/OSDATA-<uuid>/eye-mfa/   seed encryption key — persistent, local, not a datastore
-/opt/eyemfa/lib/pam_esximfa.so         VIB-installed (survives reboot natively)
-<osdata>/eye-mfa/esximfa.conf          canonical config — NOT on the datastore
-/etc/eye-mfa/esximfa.conf              runtime config copy, rebuilt at boot
+/vmfs/volumes/OSDATA-<uuid>/esxi-mfa/   seed encryption key — persistent, local, not a datastore
+/opt/esximfa/lib/pam_esximfa.so         VIB-installed (survives reboot natively)
+<osdata>/esxi-mfa/esximfa.conf          canonical config — NOT on the datastore
+/etc/esxi-mfa/esximfa.conf              runtime config copy, rebuilt at boot
 /etc/pam.d/system-auth-tally           PAM line, re-applied at boot
 /etc/profile.local                     Layer 2 stanza, re-applied at boot
 ```
@@ -163,7 +163,7 @@ through several paths that never involve a host shell at all:
 
 | Path | Why `0600` does not help |
 | --- | --- |
-| Host Client datastore browser, and `https://<host>/folder/eye-mfa/store.json?dsName=<ds>` | hostd serves datastore files **as root**. And by design the Web UI is password-only — the module never loads in hostd, so nothing is second-factored there. |
+| Host Client datastore browser, and `https://<host>/folder/esxi-mfa/store.json?dsName=<ds>` | hostd serves datastore files **as root**. And by design the Web UI is password-only — the module never loads in hostd, so nothing is second-factored there. |
 | Another host in the cluster | The store is per-host; a VMFS LUN usually is not. Root on any member host reads it. |
 | The storage underneath | VMFS is not encrypted. A mis-zoned FC LUN, iSCSI without mutual CHAP, an NFS export on a flat storage network, or an array admin all read it offline. |
 | Pubkey `scp`/`sftp` | Already an accepted gap for logins — it is also a file-read channel. |
@@ -175,7 +175,7 @@ valid codes forever, and rotating the host password does not revoke it. So the s
 is sealed at rest with a key held **off the datastore**:
 
 ```
-/vmfs/volumes/OSDATA-<uuid>/eye-mfa/seed.key      0600, 32 random bytes
+/vmfs/volumes/OSDATA-<uuid>/esxi-mfa/seed.key      0600, 32 random bytes
 ```
 
 #### Why OSDATA, and not `/etc`
@@ -190,7 +190,7 @@ files_to_save=$(find /etc -follow -type f -name '.#*' | sed -e 's,.#\(.*\),\1,g'
 ```
 
 `/etc/profile.local` has a `.#profile.local`; `/etc/rc.local.d/` has `.#local.sh`. A
-freshly created `/etc/eye-mfa/` has **no markers at all**, because visorfs does not
+freshly created `/etc/esxi-mfa/` has **no markers at all**, because visorfs does not
 create one for a brand-new path — so nothing under it ever reaches `state.tgz`. This
 is the same reason `install.sh` regenerates `esximfa.conf` at every boot instead of
 relying on `/etc` to keep it — from the key directory, not from the datastore, for
@@ -213,7 +213,7 @@ Hosts with a small boot device (USB/SD, under ~32 GB) have no OSDATA volume. The
 fallback is `/bootbank` — still persistent, still not a datastore — but ESXi
 alternates bootbanks on upgrade, so an ESXi update can lose a key stored there.
 Enrolment and `esximfa status` both say so when the fallback is in use, and
-`EYE_MFA_KEY_DIR` overrides the choice.
+`ESXI_MFA_KEY_DIR` overrides the choice.
 
 **What this buys, precisely:**
 
@@ -256,7 +256,7 @@ Subtler edits were available too: rolling `used` back on a spent bypass code, or
 resetting `last_counter` to make an observed code replayable.
 
 So the store is now **authenticated as a whole**, with an HMAC keyed by a subkey of
-the seed key (`eye-mfa/store/v1`, a separate domain from seed sealing), over the
+the seed key (`esxi-mfa/store/v1`, a separate domain from seed sealing), over the
 canonical serialisation of everything except the tag itself. Content the key did not
 produce is refused rather than believed, and the legacy plaintext read path is off
 by default (`ALLOW_PLAINTEXT_SEEDS=0`) since a plaintext entry needs no key to
@@ -299,7 +299,7 @@ boot hook copies the file into `/etc` unconditionally, so a reboot (available fr
 the Host Client with the same stolen password) applied it.
 
 Layer 2 happened to catch the interactive case, because layer 1's exempt branch
-returns `PAM_SUCCESS` *without* publishing `EYE_MFA_PASSED`, and layer 2 at the time
+returns `PAM_SUCCESS` *without* publishing `ESXI_MFA_PASSED`, and layer 2 at the time
 kept its own hardcoded list plus its own enrolment probe. That was luck, not design,
 and it was only ever partial: layer 2 guards login shells, so `ssh host 'cmd'`, `scp`
 and `sftp` under password auth traverse layer 1 and never reach it — an exempted
@@ -473,7 +473,7 @@ Additionally verified by hand:
   un-spent bypass code and a rewound replay counter are all refused with rc 4,
   while a lost key still fails open and `reseal`/`migrate` still carry an upgraded
   host across.
-- **The pubkey flag regression test passes**: `EYE_MFA_PASSED=[]` in a pubkey
+- **The pubkey flag regression test passes**: `ESXI_MFA_PASSED=[]` in a pubkey
   session, so layer 2 is never skipped on that path.
 - **A pre-existing third-party hook in the same PAM file survived** install,
   reconfiguration and uninstall — the installer only ever touches its own lines.
@@ -486,7 +486,7 @@ MFA on the Host Client is not achievable, and it is not merely a policy choice:
    no challenge/response step, so there is nowhere to render a prompt. (Putting the
    code in the password field was considered and rejected.)
 2. **hostd cannot load the module at all.** Measured: with the module in
-   `/opt/eyemfa/lib`, a `requisite` line denied every API login *even on branches
+   `/opt/esximfa/lib`, a `requisite` line denied every API login *even on branches
    that return `PAM_SUCCESS` immediately* — `exempt=root`, which returns before any
    other work, still failed. Wiring the same line `optional` let logins through.
    That is the signature of a module PAM could not `dlopen`: faulty modules fail
@@ -498,7 +498,7 @@ MFA on the Host Client is not achievable, and it is not merely a policy choice:
 So the PAM line uses:
 
 ```
-auth  [success=ok module_unknown=ignore default=bad]  /opt/eyemfa/lib/pam_esximfa.so ...
+auth  [success=ok module_unknown=ignore default=bad]  /opt/esximfa/lib/pam_esximfa.so ...
 ```
 
 `module_unknown=ignore` is load-bearing. It lets hostd's load failure be ignored
@@ -570,8 +570,11 @@ reboot*, not just at install:
 
 ```sh
 esxcli system ntp set --server=<reachable-ntp> --enabled=true
-esxcli network firewall ruleset set -e true -r ntpClient
+esxcli system ntp get    # Time Synchronized: true, after a few minutes
 ```
+
+There is no firewall step on 8.0: the `ntpClient` ruleset is owned by the NTP
+service and opens when NTP is enabled; `ruleset set` on it is refused.
 
 Serving time from a nearby jump host is a legitimate answer for an air-gapped
 segment. Ours went from about −3 s of skew to well under a second, which is the

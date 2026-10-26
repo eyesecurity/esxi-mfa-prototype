@@ -34,15 +34,14 @@ Microsoft Authenticator. ESXi ships no MFA of its own for host logins.
 
 ## Why it exists
 
-The ransomware pattern on ESXi is consistent: reset a root password, add a backdoor
-account or plant an SSH key, log in as root, drop a payload, encrypt `/vmfs/volumes`.
-A stolen or planted credential is the crucial step, and it is the one a second
-factor removes.
+The ransomware pattern on ESXi is consistent: reset a root password, log in as root,
+drop a payload, encrypt `/vmfs/volumes`. A stolen or planted credential is the crucial
+step, and it is the one a second factor removes.
 
 ## How it works
 
 ESXi's login machinery has exactly one writable hook point that every login passes
-through, plus a shell-profile hook. Both are needed, because neither alone is enough.
+through, plus a shell-profile hook. Both are needed.
 
 ```
                      ┌─ password / keyboard-interactive ─→ LAYER 1  pam_esximfa.so
@@ -57,7 +56,7 @@ through, plus a shell-profile hook. Both are needed, because neither alone is en
 
 **Layer 1 — `pam_esximfa.so`**, the first rule of the `auth` stack in
 `/etc/pam.d/system-auth-tally`. Prompts `Verification code:` through the PAM
-conversation, verifies a TOTP or bypass code, and publishes `EYE_MFA_PASSED=1`.
+conversation, verifies a TOTP or bypass code, and publishes `ESXI_MFA_PASSED=1`.
 
 **Layer 2 — `mfa-profile.sh`**, sourced from `/etc/profile.local`. Fires only when
 that flag is absent. It exists because **OpenSSH never calls `pam_authenticate` for
@@ -65,19 +64,21 @@ that flag is absent. It exists because **OpenSSH never calls `pam_authenticate` 
 a key in `/etc/ssh/keys-root/authorized_keys` is a standard ESXi persistence step.
 MFA that only covered passwords would be defeated by a single file append.
 
-TOTP seeds are **sealed at rest** with a key held off the datastore (on OSDATA),
-because a datastore is readable by the Host Client browser, by other hosts on the
-same LUN, and at the storage layer — none of which involve a host shell. A plaintext
-seed taken that way is a permanent MFA bypass.
+TOTP seeds are **sealed at rest** with a key held off the datastore (on OSDATA, or
+`/bootbank` on a host that has none), because a datastore is readable by the Host
+Client browser, by other hosts on the same LUN, and at the storage layer — none of
+which involve a host shell. A plaintext seed taken that way is a permanent MFA
+bypass.
 
 The same channels are *writable*, so the whole enrolment store is **authenticated**
 with a subkey of that key: a forged enrolment, a seed swapped for a plaintext one or
-an injected bypass code is refused rather than believed. The config lives beside the
-key for the same reason — `EXEMPT_USERS` is policy, and policy on a datastore is
-policy an attacker can edit. Both layers read that one list, so exempting an account
-is a single edit. This is the one place the design fails *closed*; the
-reasoning, and the DoS it trades for, are in the
+an injected bypass code is refused rather than believed. That refusal is the one
+exception to failing open on our own trouble; the reasoning, and the DoS it trades
+for, are in the
 [design doc](docs/esxi-mfa-design.md#sealing-protected-the-read-path-and-left-the-write-path-open).
+The config lives beside the key for the same reason — `EXEMPT_USERS` is policy, and
+policy on a datastore is policy an attacker can edit. Both layers read that one
+list, so exempting an account is a single edit.
 
 ## What it covers, and what it does not
 
@@ -117,7 +118,7 @@ Measured on **ESXi 8.0 Update 3, build-24677879**, secure boot off, not domain-j
 
 Also verified by hand: Web UI logins unchanged; a simulated backdoor account refused
 on SSH but admitted to the Web UI; bypass codes consumed correctly (10/10 → 9/10);
-and the regression test that a public-key session never carries `EYE_MFA_PASSED`.
+and the regression test that a public-key session never carries `ESXI_MFA_PASSED`.
 
 Since then, on the same host:
 
@@ -156,6 +157,10 @@ Stated plainly, because the failure modes matter more than the feature.
   intervenes. Deliberate: the alternative is believing a forged store. Recovery
   never goes through the store — break-glass account, public-key `ssh host 'cmd'`,
   or deleting the PAM line.
+- **Deleting the key as well as writing the store gives a fail-open.** "No key" has
+  to mean "cannot verify" rather than "invalid", or losing the key would lock out
+  the host. That needs reach beyond the datastore, which is why the key is not on
+  one.
 - **`root` is a shared account**, so its seed is shared by everyone who uses it.
 - **Under secure boot, layer 2 does not run at all** (`/etc/profile.local` is
   skipped) and the boot-time re-apply does not happen — so MFA silently stops
@@ -174,7 +179,8 @@ mfa/esxi/esximfa           enrol / verify / status / config-check / reseal / mig
                            seed sealing, store authentication, QR
 mfa/esxi/qrcode_mini.py    pure-Python QR encoder (ESXi has no qrcode module)
 mfa/esxi/install.sh        wiring, with the safety gate; --boot re-applies at boot
-mfa/esxi/uninstall.sh      removes enforcement; --purge also deletes secrets + key
+mfa/esxi/uninstall.sh      removes enforcement; --purge also deletes the store, the
+                           key and the config
 mfa/build-vib.sh           compile the module and package the VIB
 mfa/mkvib.py               VIB + offline-bundle packager (see below)
 mfa/tests/                 seed sealing, store authentication, layer-2 exemption,

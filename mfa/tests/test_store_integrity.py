@@ -62,10 +62,10 @@ class Host:
     """A throwaway store + key, wired up the way the helper expects."""
 
     def __init__(self):
-        self.dir = tempfile.mkdtemp(prefix="eyemfa-integrity-")
-        os.environ["EYE_MFA_STORE_DIR"] = os.path.join(self.dir, "store")
-        os.environ["EYE_MFA_KEY_FILE"] = os.path.join(self.dir, "seed.key")
-        os.environ["EYE_MFA_CONF_FILE"] = os.path.join(self.dir, "esximfa.conf")
+        self.dir = tempfile.mkdtemp(prefix="esximfa-integrity-")
+        os.environ["ESXI_MFA_STORE_DIR"] = os.path.join(self.dir, "store")
+        os.environ["ESXI_MFA_KEY_FILE"] = os.path.join(self.dir, "seed.key")
+        os.environ["ESXI_MFA_CONF_FILE"] = os.path.join(self.dir, "esximfa.conf")
         MFA.CONF_PATH = os.path.join(self.dir, "runtime.conf")
 
     def close(self):

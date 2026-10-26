@@ -56,8 +56,8 @@ def _env(name, default=None):
 ESXI = _env("ESXI_HOST")
 KEY = _env("ESXI_KEY")
 PW = _env("ESXI_ROOTPW")
-STORE = _env("ESXI_STORE", "/vmfs/volumes/datastore1/eye-mfa/store.json")
-HELPER = "/opt/eyemfa/bin/esximfa"
+STORE = _env("ESXI_STORE", "/vmfs/volumes/datastore1/esxi-mfa/store.json")
+HELPER = "/opt/esximfa/bin/esximfa"
 SSH_BASE = ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR"]
 
@@ -109,11 +109,11 @@ def host_key():
     if "KEY_V1=" not in text:
         raise RuntimeError("could not read the seed key from %s — is MFA installed?"
                            % ESXI)
-    fd, path = tempfile.mkstemp(prefix="eyemfa-key-")          # mkstemp is 0600
+    fd, path = tempfile.mkstemp(prefix="esximfa-key-")          # mkstemp is 0600
     atexit.register(lambda: os.path.exists(path) and os.unlink(path))
     with os.fdopen(fd, "w") as fh:
         fh.write(text + "\n")
-    os.environ["EYE_MFA_KEY_FILE"] = path
+    os.environ["ESXI_MFA_KEY_FILE"] = path
     _host_key.append(MFA.load_key())
     return _host_key[0]
 

@@ -4,7 +4,7 @@
 #   install.sh                enrol, prove it works, then enforce
 #   install.sh --boot         re-apply config only (called from rc.local.d)
 #   install.sh --enforce      skip the interactive proof (unattended; risky)
-#   install.sh --mode optional|requisite
+#   install.sh --mode=optional|requisite
 #
 # The safety gate matters more than anything else here. The console and DCUI
 # traverse the same PAM stack as SSH, so an MFA module that rejects everyone locks
@@ -19,13 +19,13 @@
 
 set -u
 
-MODULE=/opt/eyemfa/lib/pam_esximfa.so
-HELPER=/opt/eyemfa/bin/esximfa
-PROFILE_SH=/opt/eyemfa/bin/mfa-profile.sh
+MODULE=/opt/esximfa/lib/pam_esximfa.so
+HELPER=/opt/esximfa/bin/esximfa
+PROFILE_SH=/opt/esximfa/bin/mfa-profile.sh
 PAM_FILE=/etc/pam.d/system-auth-tally
 PROFILE_LOCAL=/etc/profile.local
 LOCAL_SH=/etc/rc.local.d/local.sh
-CONF_DIR=/etc/eye-mfa
+CONF_DIR=/etc/esxi-mfa
 # The runtime copy. The canonical config lives beside the seed key on a persistent
 # local volume — NOT on the datastore. EXEMPT_USERS is security policy, and hostd
 # serves datastore files to the Host Client browser and /folder?dsName=... as root,
@@ -48,8 +48,8 @@ keyfile() { "$HELPER" keypath 2>/dev/null; }
 # so MFA is still enforced everywhere the module does load (sshd, console).
 CTL_ENFORCE="[success=ok module_unknown=ignore default=bad]"
 CTL_MONITOR="optional"
-MARK_BEGIN="# --- eye-mfa begin (managed, do not edit) ---"
-MARK_END="# --- eye-mfa end ---"
+MARK_BEGIN="# --- esxi-mfa begin (managed, do not edit) ---"
+MARK_END="# --- esxi-mfa end ---"
 EXEMPT_DEFAULT="vpxuser,dcui"
 
 BOOT=0
@@ -76,7 +76,7 @@ done
 # there is one.
 log() {
 	if [ "$BOOT" = "1" ]; then
-		logger -t eyemfa-install "$*"
+		logger -t esximfa-install "$*"
 		[ -t 1 ] && echo "$*"
 	else
 		echo "$*"
@@ -95,8 +95,8 @@ effective_exempt() {
 
 # --- preflight ---------------------------------------------------------------
 
-[ -f "$MODULE" ] || die "$MODULE missing — install the eyemfa VIB first"
-[ -x "$HELPER" ] || die "$HELPER missing — install the eyemfa VIB first"
+[ -f "$MODULE" ] || die "$MODULE missing — install the esximfa VIB first"
+[ -x "$HELPER" ] || die "$HELPER missing — install the esximfa VIB first"
 [ -f "$PAM_FILE" ] || die "$PAM_FILE missing"
 
 check_clock() {
@@ -112,15 +112,15 @@ check_clock() {
 		log "REFUSING: NTP is not enabled on this host, and TOTP depends on the clock."
 		log "  Enable it, then re-run:"
 		log "    esxcli system ntp set --server=<ntp-server> --enabled=true"
-		log "    esxcli network firewall ruleset set -e true -r ntpClient"
+		log "  On 8.0 the ntpClient firewall ruleset opens with the NTP service."
 		log "  Or re-run with --allow-unsynced if you accept the risk."
 		exit 1
 	fi
 	return 0
 }
 
-# The seeds are useless without the key, and the key lives on a ramdisk. If
-# auto-backup.sh never ran, a reboot loses it: every sealed seed becomes
+# The seeds are useless without the key, and the key is the one piece of state a
+# datastore backup will not bring back. Lose it and every sealed seed becomes
 # undecryptable and MFA fails OPEN — silently, which is the whole problem. Detect
 # that and say so, at boot as well as at install.
 check_key() {
@@ -189,7 +189,7 @@ write_conf() {
 # config kept there could be edited by an attacker to exempt an account of their
 # own at the next boot. Back this file up wherever you keep the key.
 #
-# /etc/eye-mfa/esximfa.conf is a copy, rebuilt from this file at every boot.
+# /etc/esxi-mfa/esximfa.conf is a copy, rebuilt from this file at every boot.
 # Numeric values are clamped to sane ranges by the helper.
 TOTP_SKEW_STEPS=1
 TOTP_DIGITS=6
@@ -203,7 +203,7 @@ THROTTLE_WINDOW=900
 ON_TAMPER=deny
 # Accounts exempt from layer 1, comma-separated. Account names only — anything
 # else is rejected by the installer, because PAM splits this into module
-# arguments. Remember that layer 2 keeps its own list.
+# arguments. Layer 2 reads this same list, so one edit covers both layers.
 #EXEMPT_USERS=vpxuser,dcui
 EOF
 		chmod 0600 "$canon"
@@ -317,7 +317,7 @@ patch_pam() {
 
 patch_profile() {
 	[ -f "$PROFILE_LOCAL" ] || die "$PROFILE_LOCAL missing"
-	if grep -q "eye-mfa begin" "$PROFILE_LOCAL" 2>/dev/null; then
+	if grep -q "esxi-mfa begin" "$PROFILE_LOCAL" 2>/dev/null; then
 		log "profile: stanza already present"
 		return 0
 	fi
@@ -331,7 +331,7 @@ patch_profile() {
 
 install_boot_hook() {
 	[ -f "$LOCAL_SH" ] || die "$LOCAL_SH missing"
-	if grep -q "eye-mfa begin" "$LOCAL_SH" 2>/dev/null; then
+	if grep -q "esxi-mfa begin" "$LOCAL_SH" 2>/dev/null; then
 		log "boot hook: already present"
 		return 0
 	fi
@@ -340,7 +340,7 @@ install_boot_hook() {
 	awk -v b="$MARK_BEGIN" -v e="$MARK_END" -v m="$MODE" '
 	  /^exit 0/ && !done {
 	     print b
-	     print "[ -x /opt/eyemfa/bin/install.sh ] && /opt/eyemfa/bin/install.sh --boot --mode=" m " >/dev/null 2>&1"
+	     print "[ -x /opt/esximfa/bin/install.sh ] && /opt/esximfa/bin/install.sh --boot --mode=" m " >/dev/null 2>&1"
 	     print e
 	     done = 1
 	  }
@@ -408,7 +408,7 @@ else
 		echo
 		echo "Code did not verify — installing PAM line as 'optional' instead of"
 		echo "'requisite', so logins keep working. Fix the authenticator, then run:"
-		echo "    /opt/eyemfa/bin/install.sh --mode=requisite"
+		echo "    /opt/esximfa/bin/install.sh --mode=requisite"
 		echo
 		MODE=optional
 	fi

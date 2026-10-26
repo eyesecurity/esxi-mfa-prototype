@@ -22,14 +22,14 @@ SRC=$HERE/esxi
 MKVIB=${MKVIB:-$HERE/mkvib.py}
 OUT=${OUT:-$HERE/dist}
 VERSION=${VERSION:-0.1.0}
-VENDOR=${VENDOR:-EyeSecurity}
+VENDOR=${VENDOR:-ESXiMFA}
 MAX_GLIBC=${MAX_GLIBC:-2.28}
 
 command -v gcc >/dev/null || { echo "gcc missing: apt-get install gcc"; exit 1; }
 [[ -f /usr/include/security/pam_modules.h ]] || { echo "PAM headers missing: apt-get install libpam0g-dev"; exit 1; }
 [[ -f $MKVIB ]] || { echo "VIB packager not found at $MKVIB"; exit 1; }
 
-WORK=$(mktemp -d /tmp/eyemfa-build.XXXXXX)
+WORK=$(mktemp -d /tmp/esximfa-build.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
 
 echo "==> compiling pam_esximfa.so"
@@ -67,17 +67,17 @@ ROOT=$WORK/payload
 # `[success=ok module_unknown=ignore default=bad]`, which treats "could not load"
 # as ignore while still failing a real rejection. Net effect: MFA is enforced for
 # sshd and the Web UI is unaffected — which is the intended policy anyway.
-mkdir -p "$ROOT/opt/eyemfa/lib" "$ROOT/opt/eyemfa/bin"
-install -m 0555 "$WORK/pam_esximfa.so"   "$ROOT/opt/eyemfa/lib/pam_esximfa.so"
-install -m 0555 "$SRC/esximfa"           "$ROOT/opt/eyemfa/bin/esximfa"
-install -m 0444 "$SRC/qrcode_mini.py"    "$ROOT/opt/eyemfa/bin/qrcode_mini.py"
-install -m 0555 "$SRC/mfa-profile.sh"    "$ROOT/opt/eyemfa/bin/mfa-profile.sh"
-install -m 0555 "$SRC/install.sh"        "$ROOT/opt/eyemfa/bin/install.sh"
-install -m 0555 "$SRC/uninstall.sh"      "$ROOT/opt/eyemfa/bin/uninstall.sh"
+mkdir -p "$ROOT/opt/esximfa/lib" "$ROOT/opt/esximfa/bin"
+install -m 0555 "$WORK/pam_esximfa.so"   "$ROOT/opt/esximfa/lib/pam_esximfa.so"
+install -m 0555 "$SRC/esximfa"           "$ROOT/opt/esximfa/bin/esximfa"
+install -m 0444 "$SRC/qrcode_mini.py"    "$ROOT/opt/esximfa/bin/qrcode_mini.py"
+install -m 0555 "$SRC/mfa-profile.sh"    "$ROOT/opt/esximfa/bin/mfa-profile.sh"
+install -m 0555 "$SRC/install.sh"        "$ROOT/opt/esximfa/bin/install.sh"
+install -m 0555 "$SRC/uninstall.sh"      "$ROOT/opt/esximfa/bin/uninstall.sh"
 
 cat > "$WORK/spec.json" <<J
 {
-  "name": "eyemfa",
+  "name": "esximfa",
   "version": "${VERSION}-0.0.1",
   "vendor": "${VENDOR}",
   "summary": "TOTP MFA for ESXi host logins",
@@ -96,7 +96,7 @@ ls -1 "$OUT"/*.vib 2>/dev/null | sed 's/^/  /'
 echo
 echo "install on the host with:"
 echo "  esxcli software vib install -v /tmp/<file>.vib"
-echo "  /opt/eyemfa/bin/install.sh"
+echo "  /opt/esximfa/bin/install.sh"
 echo
 # Reinstalling a changed payload under an unchanged version string does not fail
 # gracefully — esxcli aborts with a bare ValueError about unequal 'payloads'
