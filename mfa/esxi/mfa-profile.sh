@@ -16,12 +16,48 @@
 # would mean denying pubkey outright at the account phase.
 #
 # Sourced, not executed — so it must not `exit` on the success path, and it must
-# leave no stray variables or functions behind in the user's shell.
+# leave no stray variables or functions behind in the user's shell, except the two
+# below that exist to stay there.
+
+# Warn when the sshd gate is gone. It lives in /etc/ssh/sshd_config, which the
+# config store rebuilds on any `esxcli system ssh server config set` — dropping
+# the gate until the next boot, and leaving public-key shells guarded only by
+# this file, which a well-timed Ctrl+C skips. ESXi's ash has no PROMPT_COMMAND,
+# no DEBUG trap and does not expand PS1, so there is no hook after every command.
+# Next best: check at login, and wrap esxcli, the command that rebuilds the file.
+# Interactive shells only — mfa-gate.sh sources this too, and scripts do not need
+# it. Placed above the ESXI_MFA_PASSED test, because a gated login sets that flag.
+case $- in
+*i*)
+	if [ -x /opt/esximfa/bin/mfa-gate.sh ]; then
+		_esximfa_gate_check() {
+			grep -q "esxi-mfa begin" /etc/ssh/sshd_config 2>/dev/null && return 0
+			echo "WARNING: the MFA gate is missing from /etc/ssh/sshd_config — ESXi rebuilt it." >&2
+			echo "         Public-key SSH shells now rely on the profile prompt alone." >&2
+			echo "         Put it back:  /opt/esximfa/bin/install.sh --boot" >&2
+			logger -t esximfa -p auth.warning "sshd gate missing from sshd_config" 2>/dev/null
+			return 0
+		}
+		esxcli() {
+			local _esximfa_rc
+			/bin/esxcli "$@"
+			_esximfa_rc=$?
+			_esximfa_gate_check
+			return $_esximfa_rc
+		}
+	fi
+	;;
+esac
 
 # Already satisfied by the PAM layer? Then stay silent.
 # The flag is only ever published by pam_esximfa.so's pam_sm_authenticate; nothing
 # sets it for pubkey logins (see the invariant in pam_esximfa.c).
+#
+# The gate check runs only once a code has been accepted, here and at the bottom.
+# Before that, the warning would tell an unauthenticated key holder that the
+# Ctrl+C window is open.
 if [ "${ESXI_MFA_PASSED:-}" = "1" ]; then
+	type _esximfa_gate_check >/dev/null 2>&1 && _esximfa_gate_check
 	return 0 2>/dev/null || true
 else
 
@@ -189,6 +225,7 @@ if ! _esximfa_check; then
 fi
 
 trap - INT QUIT TSTP
+type _esximfa_gate_check >/dev/null 2>&1 && _esximfa_gate_check
 unset -f _esximfa_check 2>/dev/null
 unset _esximfa_helper _esximfa_conf _esximfa_exempt _esximfa_user _esximfa_code _esximfa_n _esximfa_rc \
       _esximfa_rc_read _esximfa_rc_probe _esximfa_x 2>/dev/null

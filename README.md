@@ -172,7 +172,9 @@ Stated plainly, because the failure modes matter more than the feature.
 - **An `esxcli system ssh server config set` removes the sshd gate.** The config
   store rewrites `/etc/ssh/sshd_config` and has no key for `ForceCommand`. The gate
   comes back at the next boot or with `install.sh --boot`. Until then, only the
-  profile layer guards public-key shells, and a timed Ctrl+C can skip it.
+  profile layer guards public-key shells, and a timed Ctrl+C can skip it. Login
+  shells warn about this after login and after every `esxcli` command. ESXi's
+  shell has no hook that runs after every command.
 - **Under secure boot, layer 2 does not run at all** (`/etc/profile.local` is
   skipped) and the boot-time re-apply does not happen — so MFA silently stops
   enforcing after a reboot.
