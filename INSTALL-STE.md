@@ -395,6 +395,18 @@ Then look at the state:
 /opt/esximfa/bin/esximfa status
 ```
 
+Example output from a lab host:
+
+```text
+[root@esxi-lab-01:~] /opt/esximfa/bin/esximfa status
+store: /vmfs/volumes/datastore1/esxi-mfa/store.json
+conf:  /vmfs/volumes/OSDATA-6a6c4de9-2af89c42-e589-000c2953363a/esxi-mfa/esximfa.conf
+key:   /vmfs/volumes/OSDATA-6a6c4de9-2af89c42-e589-000c2953363a/esxi-mfa/seed.key (ok)
+tag:   authenticated by the seed key
+USER             ENROLLED     BYPASS     SEED       LAST COUNTER
+root             2026-10-27   6/10       sealed     59770168
+```
+
 Expect these lines:
 
 - a `store:` line,

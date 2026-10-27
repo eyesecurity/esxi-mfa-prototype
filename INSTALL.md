@@ -281,7 +281,7 @@ Useful flags:
 | `--mode=requisite` | Enforce (the default). |
 | `--allow-unsynced` | Proceed with NTP off. Accepts the drift risk. |
 | `--enforce` | Skip the interactive proof. Unattended, and risky — this is the one way to lock yourself out. |
-| `--boot` | Re-apply config only. This is what the boot hook calls; you do not run it by hand except after an upgrade. |
+| `--boot` | Re-apply config only. This is what the boot hook calls at every boot. Run it by hand after every config edit — adding an account to `EXEMPT_USERS` or a key to `EXEMPT_KEYS`, for instance — and after an upgrade. |
 
 A staged rollout is worth the extra step: install `--mode=optional`, confirm prompts
 appear and codes verify on every path you care about, then promote using `--mode=requisite`.
@@ -348,6 +348,18 @@ Then check the state of things:
 
 ```sh
 /opt/esximfa/bin/esximfa status
+```
+
+Example output from a lab host:
+
+```text
+[root@esxi-lab-01:~] /opt/esximfa/bin/esximfa status
+store: /vmfs/volumes/datastore1/esxi-mfa/store.json
+conf:  /vmfs/volumes/OSDATA-6a6c4de9-2af89c42-e589-000c2953363a/esxi-mfa/esximfa.conf
+key:   /vmfs/volumes/OSDATA-6a6c4de9-2af89c42-e589-000c2953363a/esxi-mfa/seed.key (ok)
+tag:   authenticated by the seed key
+USER             ENROLLED     BYPASS     SEED       LAST COUNTER
+root             2026-10-27   6/10       sealed     59770168
 ```
 
 Expect a `store:` line, a `conf:` line, `key: … (ok)`, `tag: authenticated by the
@@ -449,7 +461,7 @@ Add it to `EXEMPT_USERS` in the canonical config — which lives beside the seed
 the only edit:
 
 ```sh
-vi $(esximfa confpath)     # normally /vmfs/volumes/OSDATA-<uuid>/esxi-mfa/esximfa.conf
+vi $(/opt/esximfa/bin/esximfa confpath)     # normally /vmfs/volumes/OSDATA-<uuid>/esxi-mfa/esximfa.conf
 ```
 
 ```
@@ -519,7 +531,7 @@ datastore on purpose: `EXEMPT_USERS` is policy, and a datastore is writable thro
 hostd without a host shell.
 
 ```sh
-vi $(esximfa confpath)
+vi $(/opt/esximfa/bin/esximfa confpath)
 /opt/esximfa/bin/esximfa config-check  # do not skip this
 /opt/esximfa/bin/install.sh --boot     # apply
 ```
