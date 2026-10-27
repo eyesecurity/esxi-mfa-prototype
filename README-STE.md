@@ -47,7 +47,8 @@ README.md is correct.
 | Store | The file that holds all enrolments: sealed seeds and bypass codes. It is on a datastore. |
 | Key | The secret that seals the seeds and authenticates the store. It is not on a datastore. |
 | Layer 1 | The PAM module `pam_esximfa.so`. It asks for a code during password logins. |
-| Layer 2 | The shell script `mfa-profile.sh`. It asks for a code when a login shell opens without a layer 1 mark. |
+| Layer 2 | The shell scripts `mfa-gate.sh` and `mfa-profile.sh`. They ask for a code when a session has no layer 1 mark. |
+| sshd gate | The script `mfa-gate.sh`. sshd runs it as `ForceCommand`, before the shell starts. |
 | PAM | Pluggable Authentication Modules. The login framework that ESXi uses for SSH and the console. |
 | DCUI | Direct Console User Interface. The menu on the physical console. |
 | VIB | vSphere Installation Bundle. The package format for ESXi software. |
@@ -68,8 +69,9 @@ Step 2 needs a stolen or planted credential. That is the step a second factor re
 
 ## How it works
 
-ESXi has exactly one writable hook point that every login passes through. It also has a
-shell-profile hook. This project uses both. Both are needed.
+ESXi has exactly one writable hook point that every login passes through. This is
+layer 1. Public-key logins do not pass through it. So a second layer runs before
+their shell starts. This is layer 2. Both layers are needed.
 
 ### Which layer asks for the code
 
@@ -81,9 +83,9 @@ flowchart TD
     L1 -->|correct code| MARK[Session is marked as verified]
     L1 -->|wrong code 3 times| DENY[Login denied]
     MARK --> SHELL1[Shell opens with no second prompt]
-    NOPAM --> C{Interactive shell?}
-    C -->|yes| L2[Layer 2: profile prompt asks for a code]
-    C -->|no: ssh host cmd, scp, sftp| KEYS{Key in EXEMPT_KEYS?}
+    NOPAM --> C{Session has a terminal?}
+    C -->|yes: a shell, or ssh -t host cmd| L2[Layer 2: sshd gate asks for a code]
+    C -->|no: ssh host cmd, scp, sftp| KEYS{Key in EXEMPT_KEYS, or account in EXEMPT_USERS?}
     KEYS -->|yes| RUN[Command runs, logged]
     KEYS -->|no| REFUSE[Refused, logged]
     L2 -->|correct code| SHELL2[Shell opens]
@@ -91,20 +93,27 @@ flowchart TD
 ```
 
 Key takeaway: layer 1 catches every password login. Layer 2 catches a public-key login
-that opens a shell. A public-key login that runs one command gets no prompt. It is
-refused, unless its key is listed in `EXEMPT_KEYS`.
+that has a terminal. A public-key login without a terminal gets no prompt. It is
+refused, unless its key is in `EXEMPT_KEYS` or its account is in `EXEMPT_USERS`.
 
 **Layer 1 is `pam_esximfa.so`.** It is the first rule of the `auth` stack in
 `/etc/pam.d/system-auth-tally`. It asks `Verification code:` through the PAM
 conversation. It checks a TOTP code or a bypass code. If the code is correct, it sets
 `ESXI_MFA_PASSED=1` for the session.
 
-**Layer 2 is `mfa-profile.sh`.** `/etc/profile.local` sources it. It runs only when
+**Layer 2 is `mfa-gate.sh` and `mfa-profile.sh`.** Layer 2 runs only when
 `ESXI_MFA_PASSED` is absent. It exists because OpenSSH never calls `pam_authenticate`
 for a public-key login. So layer 1 never runs for a key login. An attacker who plants a
 key in `/etc/ssh/keys-root/authorized_keys` walks past layer 1, and a planted key is a
 standard ESXi persistence step. MFA that covers only passwords would fail after one
 file append.
+
+On SSH, `mfa-gate.sh` runs as sshd's `ForceCommand`. It asks for the code before the
+user's shell starts. A Ctrl+C at this prompt ends the session.
+
+`mfa-profile.sh` is the fallback. `/etc/profile.local` sources it. It is weaker: a
+login shell can skip it with a Ctrl+C. The Ctrl+C must arrive before the script sets
+its trap. We measured this window: about 50 ms after the first output.
 
 **Seeds are sealed at rest.** A key encrypts the TOTP seeds. The key is not on a
 datastore. It is on OSDATA, or on `/bootbank` if the host has no OSDATA. The reason: a
@@ -133,8 +142,8 @@ account from both layers.
 | --- | --- |
 | Password SSH, and keyboard-interactive | **Yes.** Layer 1. |
 | Physical console and DCUI | **Yes.** Layer 1. |
-| Public-key SSH with an interactive shell | **Yes.** Layer 2. |
-| Public-key `ssh host 'cmd'`, `scp`, `sftp` | **Refused.** Only a key in `EXEMPT_KEYS` can do this, with no code. |
+| Public-key SSH with a terminal: a shell, or `ssh -t host 'cmd'` | **Yes.** Layer 2. |
+| Public-key `ssh host 'cmd'` without a terminal, `scp`, `sftp` | **Refused.** The host cannot ask for a code. Only a key in `EXEMPT_KEYS` or an account in `EXEMPT_USERS` can do this. The host logs each of these sessions. |
 | Web UI and vSphere API | **No.** There is no prompt channel, and hostd cannot load the module. |
 
 If an account is not enrolled, SSH and the console refuse it. The Web UI admits it. This
@@ -187,6 +196,10 @@ Off-host test suites run anywhere:
 | `test_seed_crypto.py` | 47 |
 | `test_store_integrity.py` | 54 |
 | `test_layer2_exempt.py` | 24 |
+| `test_layer2_notty_keys.py` | 25 |
+| `test_layer2_interrupt.py` | 14 |
+| `test_layer2_gate_repair.py` | 12 |
+| `test_install_sshd.py` | 12 |
 | `mkvib.py selftest` | round trip and reproducibility |
 
 ## Known gaps
@@ -204,10 +217,11 @@ We state these plainly. The failure modes matter more than the feature.
 - **A key in `EXEMPT_KEYS` runs commands with no code.** `ssh host 'cmd'`, `scp` and
   `sftp` have no terminal, so the host cannot ask for a code. A key login of this type
   is refused, unless the key's fingerprint is in `EXEMPT_KEYS`. A listed key is a
-  full bypass. List only automation keys and your break-glass key. The host logs each
-  of these sessions. When the sshd gate is missing, unlisted keys get through again.
-  This occurs under secure boot, and after ESXi rebuilds `sshd_config`, until the
-  gate is added again.
+  full bypass. List only automation keys and your break-glass key. An account in
+  `EXEMPT_USERS` also gets through, as on all other paths. The host logs each of these
+  sessions, allowed or refused, with the tag `esximfa: sshd gate: no-tty`. When the
+  sshd gate is missing, unlisted keys get through again. This occurs under secure
+  boot, and after ESXi rebuilds `sshd_config`, until the gate is added again.
 - **The Web UI and the vSphere API use only a password.** This is also true for
   accounts that are not enrolled. To close it, you need a *signed* VIB that installs
   into `/lib/security`.
@@ -224,6 +238,13 @@ We state these plainly. The failure modes matter more than the feature.
   lock out the host. The attacker needs reach beyond the datastore. That is why the key
   is not on one.
 - **`root` is a shared account.** Everyone who uses `root` shares its seed.
+- **`esxcli system ssh server config set` removes the sshd gate.** This command
+  rewrites `/etc/ssh/sshd_config`. The config store has no key for `ForceCommand`. The
+  gate comes back at the next boot, or when you run `install.sh --boot`. Until then,
+  only `mfa-profile.sh` guards public-key shells, and a timed Ctrl+C can skip it.
+  A login shell adds the gate again after login and after each `esxcli` command. If
+  it cannot, it shows a warning. A change from outside a shell (Host Client,
+  vCenter) stays until one of these events, the next boot, or `install.sh --sshd`.
 - **Under secure boot, layer 2 does not run.** ESXi skips `/etc/profile.local`. The
   boot-time re-apply also does not happen. So MFA silently stops after a reboot.
 - **The installer safety gate only proves that `root` can verify a code.** Then it
@@ -235,7 +256,8 @@ We state these plainly. The failure modes matter more than the feature.
 
 ```
 mfa/esxi/pam_esximfa.c     layer 1: the PAM module (C; delivered by VIB)
-mfa/esxi/mfa-profile.sh    layer 2: the login-shell prompt
+mfa/esxi/mfa-gate.sh       layer 2: sshd ForceCommand, asks before the shell starts
+mfa/esxi/mfa-profile.sh    layer 2: the login-shell prompt (console; SSH fallback)
 mfa/esxi/esximfa           enrol / verify / status / config-check / reseal / migrate,
                            seed sealing, store authentication, QR
 mfa/esxi/qrcode_mini.py    pure-Python QR encoder (ESXi has no qrcode module)
@@ -245,7 +267,8 @@ mfa/esxi/uninstall.sh      removes enforcement; --purge also deletes the store, 
 mfa/build-vib.sh           compiles the module and packages the VIB
 mfa/mkvib.py               VIB and offline-bundle packager (see below)
 mfa/tests/                 seed sealing, store authentication, layer-2 exemption,
-                           QR decode, host login-path matrix
+                           interrupts and gate repair, sshd wiring, QR decode,
+                           host login-path matrix
 docs/                      design reasons and the operational runbook
 ```
 
