@@ -310,7 +310,7 @@ Useful flags:
 | `--mode=requisite` | Enforce MFA. This is the default. |
 | `--allow-unsynced` | Continue with NTP off. You accept the risk of clock drift. |
 | `--enforce` | Skip the interactive check. This is for unattended installs, and it is dangerous. It is the one way that you can lock yourself out. |
-| `--boot` | Re-apply the configuration only. The boot hook calls this. Do not run it manually, except after an upgrade. |
+| `--boot` | Re-apply the configuration only. The boot hook calls this at each boot. Run it manually after each edit of the config, for example to add an account to `EXEMPT_USERS` or a key to `EXEMPT_KEYS`. Also run it after an upgrade. |
 
 We recommend a staged rollout. It is worth the extra step:
 
@@ -393,6 +393,18 @@ Then look at the state:
 
 ```sh
 /opt/esximfa/bin/esximfa status
+```
+
+Example output from a lab host:
+
+```text
+[root@esxi-lab-01:~] /opt/esximfa/bin/esximfa status
+store: /vmfs/volumes/datastore1/esxi-mfa/store.json
+conf:  /vmfs/volumes/OSDATA-6a6c4de9-2af89c42-e589-000c2953363a/esxi-mfa/esximfa.conf
+key:   /vmfs/volumes/OSDATA-6a6c4de9-2af89c42-e589-000c2953363a/esxi-mfa/seed.key (ok)
+tag:   authenticated by the seed key
+USER             ENROLLED     BYPASS     SEED       LAST COUNTER
+root             2026-10-27   6/10       sealed     59770168
 ```
 
 Expect these lines:
@@ -618,22 +630,35 @@ vi $(/opt/esximfa/bin/esximfa confpath)
 
 ## Disarm MFA quickly
 
-**To disarm, change the PAM config, not the package.** You can edit the PAM config
+**To disarm, change the config files, not the package.** You can edit these files
 while the host runs. The change applies at the next login. It needs no reboot and no
-service restart. You cannot remove the VIB while the host runs, because sshd keeps
-the module mapped.
+service restart. sshd starts once for each connection, through inetd, so it reads the
+changed `sshd_config` immediately. You cannot remove the VIB while the host runs,
+because sshd keeps the module mapped.
 
 ```sh
-# from anywhere you have the root key — the one-shot form does NOT prompt
-ssh -i <key> root@<esxi-host> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally"
+# from anywhere with a root key listed in EXEMPT_KEYS — the one-shot form does NOT prompt
+ssh -i <key> root@<esxi-host> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally; \
+                               sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/ssh/sshd_config; \
+                               sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/profile.local"
 ```
+
+This command disarms both layers:
+
+- The first `sed` removes the PAM line. This disarms layer 1.
+- The second and third `sed` remove the MFA stanza from `sshd_config` and from
+  `/etc/profile.local`. This disarms layer 2.
+
+If you remove only the PAM line, public-key logins with a terminal still ask for a
+code.
 
 Two warnings:
 
 - **Use the `ssh host 'cmd'` form, without `-t`.** An interactive
   `ssh root@<esxi-host>`, or any session with a terminal, starts layer 2. Layer 2
   asks you for a code.
-- **This disarm stays only until the next boot.** The boot hook adds the line again.
+- **This disarm stays only until the next boot.** The boot hook adds the PAM line
+  and the two layer 2 stanzas again.
   For a permanent disarm, run the uninstaller:
 
 ```sh

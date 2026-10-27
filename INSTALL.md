@@ -281,7 +281,7 @@ Useful flags:
 | `--mode=requisite` | Enforce (the default). |
 | `--allow-unsynced` | Proceed with NTP off. Accepts the drift risk. |
 | `--enforce` | Skip the interactive proof. Unattended, and risky — this is the one way to lock yourself out. |
-| `--boot` | Re-apply config only. This is what the boot hook calls; you do not run it by hand except after an upgrade. |
+| `--boot` | Re-apply config only. This is what the boot hook calls at every boot. Run it by hand after every config edit — adding an account to `EXEMPT_USERS` or a key to `EXEMPT_KEYS`, for instance — and after an upgrade. |
 
 A staged rollout is worth the extra step: install `--mode=optional`, confirm prompts
 appear and codes verify on every path you care about, then promote using `--mode=requisite`.
@@ -348,6 +348,18 @@ Then check the state of things:
 
 ```sh
 /opt/esximfa/bin/esximfa status
+```
+
+Example output from a lab host:
+
+```text
+[root@esxi-lab-01:~] /opt/esximfa/bin/esximfa status
+store: /vmfs/volumes/datastore1/esxi-mfa/store.json
+conf:  /vmfs/volumes/OSDATA-6a6c4de9-2af89c42-e589-000c2953363a/esxi-mfa/esximfa.conf
+key:   /vmfs/volumes/OSDATA-6a6c4de9-2af89c42-e589-000c2953363a/esxi-mfa/seed.key (ok)
+tag:   authenticated by the seed key
+USER             ENROLLED     BYPASS     SEED       LAST COUNTER
+root             2026-10-27   6/10       sealed     59770168
 ```
 
 Expect a `store:` line, a `conf:` line, `key: … (ok)`, `tag: authenticated by the
@@ -449,7 +461,7 @@ Add it to `EXEMPT_USERS` in the canonical config — which lives beside the seed
 the only edit:
 
 ```sh
-vi $(esximfa confpath)     # normally /vmfs/volumes/OSDATA-<uuid>/esxi-mfa/esximfa.conf
+vi $(/opt/esximfa/bin/esximfa confpath)     # normally /vmfs/volumes/OSDATA-<uuid>/esxi-mfa/esximfa.conf
 ```
 
 ```
@@ -519,7 +531,7 @@ datastore on purpose: `EXEMPT_USERS` is policy, and a datastore is writable thro
 hostd without a host shell.
 
 ```sh
-vi $(esximfa confpath)
+vi $(/opt/esximfa/bin/esximfa confpath)
 /opt/esximfa/bin/esximfa config-check  # do not skip this
 /opt/esximfa/bin/install.sh --boot     # apply
 ```
@@ -549,22 +561,29 @@ duplicate keys and says which copy wins, and lists values that will be clamped.
 
 ## Disarming it in a hurry
 
-**The PAM config is the lever, not the package.** It is hot-editable and takes effect
-on the next login, with no reboot and no service restart. The VIB, by contrast,
-cannot be hot-removed at all while sshd holds the module mapped.
+**The config files are the lever, not the package.** They are hot-editable and take
+effect on the next login, with no reboot and no service restart — sshd runs per
+connection from inetd, so it reads the edited `sshd_config` straight away. The VIB,
+by contrast, cannot be hot-removed at all while sshd holds the module mapped.
 
 ```sh
-# from anywhere you have the root key — the one-shot form does NOT prompt
-ssh -i <key> root@<esxi-host> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally"
+# from anywhere with a root key listed in EXEMPT_KEYS — the one-shot form does NOT prompt
+ssh -i <key> root@<esxi-host> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally; \
+                               sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/ssh/sshd_config; \
+                               sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/profile.local"
 ```
+
+The first `sed` disarms layer 1, the PAM line. The other two disarm layer 2: the
+sshd gate and the `/etc/profile.local` stanza. Removing only the PAM line leaves
+public-key logins with a terminal still asking for a code.
 
 Two things that will trip you up:
 
 - **Use the `ssh host 'cmd'` form, without `-t`.** An interactive
   `ssh root@<esxi-host>`, or any session with a terminal, triggers layer 2 and will
   ask you for a code.
-- **That lasts only until the next boot** — the boot hook re-applies the line. For a
-  durable disarm, run the uninstaller instead:
+- **That lasts only until the next boot** — the boot hook re-applies the PAM line
+  and both layer 2 stanzas. For a durable disarm, run the uninstaller instead:
 
 ```sh
 ssh -i <key> root@<esxi-host> '/opt/esximfa/bin/uninstall.sh'
