@@ -566,17 +566,28 @@ on the next login, with no reboot and no service restart. The VIB, by contrast,
 cannot be hot-removed at all while sshd holds the module mapped.
 
 ```sh
-# from anywhere you have the root key — the one-shot form does NOT prompt
+# from anywhere with a root key listed in EXEMPT_KEYS — the one-shot form does NOT prompt
 ssh -i <key> root@<esxi-host> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally"
 ```
+
+That removes layer 1 only. Public-key logins with a terminal still get the layer 2
+prompt, from the sshd gate and from `/etc/profile.local`. To disarm layer 2 as well,
+remove both stanzas:
+
+```sh
+ssh -i <key> root@<esxi-host> "sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/ssh/sshd_config; \
+                               sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/profile.local"
+```
+
+sshd runs per connection from inetd, so this too takes effect on the next login.
 
 Two things that will trip you up:
 
 - **Use the `ssh host 'cmd'` form, without `-t`.** An interactive
   `ssh root@<esxi-host>`, or any session with a terminal, triggers layer 2 and will
   ask you for a code.
-- **That lasts only until the next boot** — the boot hook re-applies the line. For a
-  durable disarm, run the uninstaller instead:
+- **That lasts only until the next boot** — the boot hook re-applies the PAM line
+  and both layer 2 stanzas. For a durable disarm, run the uninstaller instead:
 
 ```sh
 ssh -i <key> root@<esxi-host> '/opt/esximfa/bin/uninstall.sh'

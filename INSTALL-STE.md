@@ -630,22 +630,35 @@ vi $(/opt/esximfa/bin/esximfa confpath)
 
 ## Disarm MFA quickly
 
-**To disarm, change the PAM config, not the package.** You can edit the PAM config
+**To disarm, change the config files, not the package.** You can edit these files
 while the host runs. The change applies at the next login. It needs no reboot and no
 service restart. You cannot remove the VIB while the host runs, because sshd keeps
 the module mapped.
 
 ```sh
-# from anywhere you have the root key — the one-shot form does NOT prompt
+# from anywhere with a root key listed in EXEMPT_KEYS — the one-shot form does NOT prompt
 ssh -i <key> root@<esxi-host> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally"
 ```
+
+This command disarms layer 1 only. Public-key logins with a terminal still get the
+layer 2 prompt. The sshd gate and `/etc/profile.local` ask for the code. To disarm
+layer 2 too, remove the MFA stanza from both files:
+
+```sh
+ssh -i <key> root@<esxi-host> "sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/ssh/sshd_config; \
+                               sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/profile.local"
+```
+
+sshd starts once for each connection, through inetd. So this change also applies at
+the next login.
 
 Two warnings:
 
 - **Use the `ssh host 'cmd'` form, without `-t`.** An interactive
   `ssh root@<esxi-host>`, or any session with a terminal, starts layer 2. Layer 2
   asks you for a code.
-- **This disarm stays only until the next boot.** The boot hook adds the line again.
+- **This disarm stays only until the next boot.** The boot hook adds the PAM line
+  and the two layer 2 stanzas again.
   For a permanent disarm, run the uninstaller:
 
 ```sh
