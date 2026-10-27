@@ -310,7 +310,7 @@ Useful flags:
 | `--mode=requisite` | Enforce MFA. This is the default. |
 | `--allow-unsynced` | Continue with NTP off. You accept the risk of clock drift. |
 | `--enforce` | Skip the interactive check. This is for unattended installs, and it is dangerous. It is the one way that you can lock yourself out. |
-| `--boot` | Re-apply the configuration only. The boot hook calls this. Do not run it manually, except after an upgrade. |
+| `--boot` | Re-apply the configuration only. The boot hook calls this at each boot. Run it manually after each edit of the config, for example to add an account to `EXEMPT_USERS` or a key to `EXEMPT_KEYS`. Also run it after an upgrade. |
 
 We recommend a staged rollout. It is worth the extra step:
 
