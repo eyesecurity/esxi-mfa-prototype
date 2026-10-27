@@ -93,7 +93,7 @@ list, so exempting an account is a single edit.
 | Password SSH (and keyboard-interactive) | **yes** — layer 1 |
 | Physical console / DCUI | **yes** — layer 1 |
 | Public-key SSH with a terminal: a shell, or `ssh -t host 'cmd'` | **yes** — layer 2 |
-| Public-key `ssh host 'cmd'` without a terminal, `scp`, `sftp` | **refused** — no code can be asked, so only keys listed in `EXEMPT_KEYS` may; every such session is logged |
+| Public-key `ssh host 'cmd'` without a terminal, `scp`, `sftp` | **refused** — no code can be asked, so only keys listed in `EXEMPT_KEYS` and accounts in `EXEMPT_USERS` may; every such session is logged |
 | Web UI / vSphere API | **no** — no prompt channel exists, and hostd cannot load the module |
 
 Unenrolled accounts — including one an attacker adds — are **refused** on SSH and
@@ -137,6 +137,7 @@ Since then, on the same host:
 
 Off-host suites, runnable anywhere: `test_seed_crypto.py` (47), `test_store_integrity.py`
 (54), `test_layer2_exempt.py` (24), `test_layer2_notty_keys.py` (25),
+`test_layer2_interrupt.py` (14), `test_layer2_gate_repair.py` (12),
 `test_install_sshd.py` (12), `mkvib.py selftest`.
 
 ## Known gaps
@@ -155,6 +156,7 @@ Stated plainly, because the failure modes matter more than the feature.
   and `sftp` have no terminal to ask on, so key logins of that kind are refused
   unless the key's fingerprint is listed. A listed key is a complete bypass for
   whoever holds it: list automation keys and your break-glass key, nothing else.
+  Accounts in `EXEMPT_USERS` pass as well, as they do on every other path.
   Allowed or refused, each such session is logged (`esximfa: sshd gate: no-tty`).
   While the sshd gate is missing — secure boot, or ESXi has rebuilt
   `sshd_config` and it has not been re-added yet — unlisted keys pass again.
@@ -201,8 +203,9 @@ mfa/esxi/uninstall.sh      removes enforcement; --purge also deletes the store, 
                            key and the config
 mfa/build-vib.sh           compile the module and package the VIB
 mfa/mkvib.py               VIB + offline-bundle packager (see below)
-mfa/tests/                 seed sealing, store authentication, layer-2 exemption
-                           and interrupts, QR decode, host login-path matrix
+mfa/tests/                 seed sealing, store authentication, layer-2 exemption,
+                           interrupts and gate repair, sshd wiring, QR decode,
+                           host login-path matrix
 docs/                      design rationale and operational runbook
 ```
 
