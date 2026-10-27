@@ -561,25 +561,21 @@ duplicate keys and says which copy wins, and lists values that will be clamped.
 
 ## Disarming it in a hurry
 
-**The PAM config is the lever, not the package.** It is hot-editable and takes effect
-on the next login, with no reboot and no service restart. The VIB, by contrast,
-cannot be hot-removed at all while sshd holds the module mapped.
+**The config files are the lever, not the package.** They are hot-editable and take
+effect on the next login, with no reboot and no service restart — sshd runs per
+connection from inetd, so it reads the edited `sshd_config` straight away. The VIB,
+by contrast, cannot be hot-removed at all while sshd holds the module mapped.
 
 ```sh
 # from anywhere with a root key listed in EXEMPT_KEYS — the one-shot form does NOT prompt
-ssh -i <key> root@<esxi-host> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally"
-```
-
-That removes layer 1 only. Public-key logins with a terminal still get the layer 2
-prompt, from the sshd gate and from `/etc/profile.local`. To disarm layer 2 as well,
-remove both stanzas:
-
-```sh
-ssh -i <key> root@<esxi-host> "sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/ssh/sshd_config; \
+ssh -i <key> root@<esxi-host> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally; \
+                               sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/ssh/sshd_config; \
                                sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/profile.local"
 ```
 
-sshd runs per connection from inetd, so this too takes effect on the next login.
+The first `sed` disarms layer 1, the PAM line. The other two disarm layer 2: the
+sshd gate and the `/etc/profile.local` stanza. Removing only the PAM line leaves
+public-key logins with a terminal still asking for a code.
 
 Two things that will trip you up:
 

@@ -632,25 +632,25 @@ vi $(/opt/esximfa/bin/esximfa confpath)
 
 **To disarm, change the config files, not the package.** You can edit these files
 while the host runs. The change applies at the next login. It needs no reboot and no
-service restart. You cannot remove the VIB while the host runs, because sshd keeps
-the module mapped.
+service restart. sshd starts once for each connection, through inetd, so it reads the
+changed `sshd_config` immediately. You cannot remove the VIB while the host runs,
+because sshd keeps the module mapped.
 
 ```sh
 # from anywhere with a root key listed in EXEMPT_KEYS — the one-shot form does NOT prompt
-ssh -i <key> root@<esxi-host> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally"
-```
-
-This command disarms layer 1 only. Public-key logins with a terminal still get the
-layer 2 prompt. The sshd gate and `/etc/profile.local` ask for the code. To disarm
-layer 2 too, remove the MFA stanza from both files:
-
-```sh
-ssh -i <key> root@<esxi-host> "sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/ssh/sshd_config; \
+ssh -i <key> root@<esxi-host> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally; \
+                               sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/ssh/sshd_config; \
                                sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/profile.local"
 ```
 
-sshd starts once for each connection, through inetd. So this change also applies at
-the next login.
+This command disarms both layers:
+
+- The first `sed` removes the PAM line. This disarms layer 1.
+- The second and third `sed` remove the MFA stanza from `sshd_config` and from
+  `/etc/profile.local`. This disarms layer 2.
+
+If you remove only the PAM line, public-key logins with a terminal still ask for a
+code.
 
 Two warnings:
 
