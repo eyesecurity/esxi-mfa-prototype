@@ -481,7 +481,17 @@ channel, and it only works if you listed the key *before* the emergency:
 ssh -i <key> root@<esxi> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally"
 ```
 
-Effective on the next login, no reboot, no service restart.
+That disarms layer 1 only. Public-key logins with a terminal are still prompted by
+layer 2 — the sshd gate and the `/etc/profile.local` stanza. To disarm both layers:
+
+```sh
+ssh -i <key> root@<esxi> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally; \
+                          sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/ssh/sshd_config; \
+                          sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/profile.local"
+```
+
+Effective on the next login, no reboot, no service restart: sshd runs per
+connection from inetd, so it reads the edited `sshd_config` straight away.
 
 Two things that will trip you up:
 
@@ -490,7 +500,8 @@ Two things that will trip you up:
   one-shot command form does not — for a listed key. An unlisted key is refused with
   `MFA: a key login without a terminal needs a key listed in EXEMPT_KEYS.`
 - **That disarms it only until the next boot.** The boot hook re-applies the PAM
-  line. For a durable disarm, also remove the hook and persist:
+  line and both layer 2 stanzas. For a durable disarm, also remove the hook and
+  persist:
 
 ```sh
 ssh -i <key> root@<esxi> "sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/rc.local.d/local.sh; \
@@ -581,8 +592,10 @@ and *tested* before you enforce anything.
 # install
 esxcli software vib install -v /tmp/<file>.vib && /opt/esximfa/bin/install.sh
 
-# PANIC: disarm now, from anywhere with the root key listed in EXEMPT_KEYS
-ssh -i <key> root@<esxi> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally"
+# PANIC: disarm now (both layers), from anywhere with the root key listed in EXEMPT_KEYS
+ssh -i <key> root@<esxi> "sed -i '/pam_esximfa/d' /etc/pam.d/system-auth-tally; \
+                          sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/ssh/sshd_config; \
+                          sed -i '/esxi-mfa begin/,/esxi-mfa end/d' /etc/profile.local"
 
 # PANIC: durable disarm
 ssh -i <key> root@<esxi> '/opt/esximfa/bin/uninstall.sh'
