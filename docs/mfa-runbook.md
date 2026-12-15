@@ -77,7 +77,7 @@ scp dist/*_esximfa_*.vib root@<esxi>:/tmp/
 ```
 
 Detail, and how to verify the package before it goes near a host:
-[INSTALL.md §1](../INSTALL.md#step-1--build-the-vib).
+[INSTALL.md §1](../INSTALL.md#step-1-build-the-vib).
 
 ```sh
 # --- on the ESXi host: install ---
