@@ -1,250 +1,311 @@
 # ESXi TOTP MFA
 
-A TOTP second factor for **ESXi host logins** — SSH, the physical console and the
-DCUI — prompted *inside the same session*, working with Google Authenticator and
-Microsoft Authenticator. ESXi ships no MFA of its own for host logins.
+This project adds a second factor to ESXi host logins. It covers SSH, the physical
+console and the DCUI. The host asks for the code inside the same session. Google
+Authenticator and Microsoft Authenticator can make the code. ESXi has no MFA of its own
+for host logins.
 
-> ## ⚠️ Research proof-of-concept — use at your own risk
+This file uses controlled language: short sentences, one idea per sentence, one term
+per thing.
+
+> ## ⚠️ WARNING: This is research. Use it at your own risk.
 >
-> This is published **as-is, unsupported research**. It is not a product, it is not
-> officially supported by Eye Security, and there is **no warranty of any kind** —
-> see [LICENSE](LICENSE).
+> This code is published as is. It is not a product. Eye Security does not support it.
+> There is no warranty of any kind. See [LICENSE](LICENSE).
 >
-> Understand specifically what you are taking on:
+> Know these four things before you install it:
 >
-> - **It is lab-proven, not production-proven.** Everything here was measured on one
->   host — ESXi 8.0 Update 3, build-24677879, secure boot off. It has not been run at
->   scale, across versions, or through an ESXi upgrade cycle.
-> - **It sits in the authentication path of your hypervisor.** A mistake here does
->   not degrade a feature, it locks you out of the host — and the console and DCUI
->   traverse the same PAM stack as SSH, so "walk to the machine" is *not* a way back
->   in. Read [INSTALL.md](INSTALL.md) end to end, and set up the break-glass account
->   *before* you enforce anything.
-> - **There is a known, unfixed blocker.** Do not install this on an AD-joined host:
->   unenrolled domain users get locked out of SSH and the console while keeping the
->   Web UI. See [Known gaps](#known-gaps).
-> - **It requires an unsigned VIB**, so it needs host acceptance level
->   `CommunitySupported` and secure boot off. That is a security trade in itself.
+> - **It is proven in a lab only.** All results come from one host: ESXi 8.0 Update 3,
+>   build-24677879, secure boot off. We did not run it at scale, on other versions, or
+>   through an ESXi upgrade.
+> - **It sits in the login path of your hypervisor.** A mistake here does not break a
+>   feature. It locks you out of the host. The console and the DCUI use the same PAM
+>   stack as SSH. So a walk to the machine does not get you back in. Read
+>   [INSTALL.md](INSTALL.md) from start to end. Create the break-glass account *before*
+>   you enforce anything.
+> - **One known blocker is not fixed.** Do not install this on a host that is joined to
+>   Active Directory. Domain users who are not enrolled lose SSH and the console, but
+>   keep the Web UI. See [Known gaps](#known-gaps).
+> - **It needs an unsigned VIB.** So the host acceptance level must be
+>   `CommunitySupported`, and secure boot must be off. That is a security trade in itself.
 >
-> **Why we are publishing it anyway:** ESXi is where ransomware crews end up, host
-> logins are the step they rely on, and there is no second factor available for
-> them. We think the approach has merit and that the findings underneath it — most
-> of which cost real debugging time — are worth more in the open than in a private
-> repo. Take the ideas, take the code, break it, improve it.
+> **Why we publish it anyway:** Ransomware crews target ESXi. Host logins are the step
+> they depend on. There is no second factor for those logins. We think the approach
+> has merit. The findings under it cost real debug time. They are worth more in the
+> open than in a private repo. Take the ideas, take the code, break it, improve it.
+
+## Terms
+
+| Term | Meaning in this document |
+| --- | --- |
+| MFA | Multi-factor authentication. The login needs a password or a key, plus a code. |
+| TOTP | Time-based one-time password. The 6-digit code from an authenticator app. |
+| Code | A TOTP code or a bypass code. |
+| Bypass code | One of 10 single-use codes that you get at enrolment. It works when the app or the key is not available. |
+| Seed | The secret that makes TOTP codes for one account. |
+| Store | The file that holds all enrolments: sealed seeds and bypass codes. It is on a datastore. |
+| Key | The secret that seals the seeds and authenticates the store. It is not on a datastore. |
+| Layer 1 | The PAM module `pam_esximfa.so`. It asks for a code during password logins. |
+| Layer 2 | The shell scripts `mfa-gate.sh` and `mfa-profile.sh`. They ask for a code when a session has no layer 1 mark. |
+| sshd gate | The script `mfa-gate.sh`. sshd runs it as `ForceCommand`, before the shell starts. |
+| PAM | Pluggable Authentication Modules. The login framework that ESXi uses for SSH and the console. |
+| DCUI | Direct Console User Interface. The menu on the physical console. |
+| VIB | vSphere Installation Bundle. The package format for ESXi software. |
+| Break-glass account | A spare local account that MFA exempts. Use it to get back in when MFA fails. |
+| Fail open | If MFA cannot check a code, the login is allowed. |
+| Fail closed | If MFA cannot check a code, the login is denied. |
 
 ## Why it exists
 
-The ransomware pattern on ESXi is consistent: reset a root password, log in as root,
-drop a payload, encrypt `/vmfs/volumes`. A stolen or planted credential is the crucial
-step, and it is the one a second factor removes.
+The ransomware pattern on ESXi is always the same:
+
+1. Reset the root password.
+2. Log in as root.
+3. Drop a payload.
+4. Encrypt `/vmfs/volumes`.
+
+Step 2 needs a stolen or planted credential. That is the step a second factor removes.
 
 ## How it works
 
-ESXi's login machinery has exactly one writable hook point that every login passes
-through. Public-key logins skip it, so a second layer runs before their shell
-starts. Both are needed.
+ESXi has exactly one writable hook point that every login passes through. This is
+layer 1. Public-key logins do not pass through it. So a second layer runs before
+their shell starts. This is layer 2. Both layers are needed.
 
+### Which layer asks for the code
+
+```mermaid
+flowchart TD
+    A[Login attempt: SSH, console or DCUI] --> B{How does the user authenticate?}
+    B -->|password or keyboard-interactive| L1[Layer 1: pam_esximfa.so asks for a code]
+    B -->|public key| NOPAM[PAM auth stack does not run]
+    L1 -->|correct code| MARK[Session is marked as verified]
+    L1 -->|wrong code 3 times| DENY[Login denied]
+    MARK --> SHELL1[Shell opens with no second prompt]
+    NOPAM --> C{Session has a terminal?}
+    C -->|yes: a shell, or ssh -t host cmd| L2[Layer 2: sshd gate asks for a code]
+    C -->|no: ssh host cmd, scp, sftp| KEYS{Key in EXEMPT_KEYS, or account in EXEMPT_USERS?}
+    KEYS -->|yes| RUN[Command runs, logged]
+    KEYS -->|no| REFUSE[Refused, logged]
+    L2 -->|correct code| SHELL2[Shell opens]
+    L2 -->|wrong code| CLOSE[Session closed]
 ```
-                     ┌─ password / keyboard-interactive ─→ LAYER 1  pam_esximfa.so
-  login attempt ─────┤                                      prompts, then marks the
-                     │                                       session as verified
-                     └─ publickey ──────────────────────→ (auth stack never runs)
-                                                              │
-                                    session with a terminal   ↓
-                                                          LAYER 2  sshd ForceCommand
-                                                          fires only if unmarked
-```
 
-**Layer 1 — `pam_esximfa.so`**, the first rule of the `auth` stack in
-`/etc/pam.d/system-auth-tally`. Prompts `Verification code:` through the PAM
-conversation, verifies a TOTP or bypass code, and publishes `ESXI_MFA_PASSED=1`.
+Key takeaway: layer 1 catches every password login. Layer 2 catches a public-key login
+that has a terminal. A public-key login without a terminal gets no prompt. It is
+refused, unless its key is in `EXEMPT_KEYS` or its account is in `EXEMPT_USERS`.
 
-**Layer 2 — `mfa-gate.sh` and `mfa-profile.sh`.** Fires only when that flag is
-absent. It exists because **OpenSSH never calls `pam_authenticate` for
-`publickey`**, so layer 1 is not invoked at all for key-based logins — and planting
-a key in `/etc/ssh/keys-root/authorized_keys` is a standard ESXi persistence step.
-MFA that only covered passwords would be defeated by a single file append.
+**Layer 1 is `pam_esximfa.so`.** It is the first rule of the `auth` stack in
+`/etc/pam.d/system-auth-tally`. It asks `Verification code:` through the PAM
+conversation. It checks a TOTP code or a bypass code. If the code is correct, it sets
+`ESXI_MFA_PASSED=1` for the session.
 
-On SSH, `mfa-gate.sh` runs as sshd's `ForceCommand`, before the user's shell
-starts. A Ctrl+C there ends the session. `mfa-profile.sh`, sourced from
-`/etc/profile.local`, is the fallback: a login shell can skip it with a Ctrl+C
-sent before its trap is set (measured: within about 50 ms of the first output).
+**Layer 2 is `mfa-gate.sh` and `mfa-profile.sh`.** Layer 2 runs only when
+`ESXI_MFA_PASSED` is absent. It exists because OpenSSH never calls `pam_authenticate`
+for a public-key login. So layer 1 never runs for a key login. An attacker who plants a
+key in `/etc/ssh/keys-root/authorized_keys` walks past layer 1, and a planted key is a
+standard ESXi persistence step. MFA that covers only passwords would fail after one
+file append.
 
-TOTP seeds are **sealed at rest** with a key held off the datastore (on OSDATA, or
-`/bootbank` on a host that has none), because a datastore is readable by the Host
-Client browser, by other hosts on the same LUN, and at the storage layer — none of
-which involve a host shell. A plaintext seed taken that way is a permanent MFA
-bypass.
+On SSH, `mfa-gate.sh` runs as sshd's `ForceCommand`. It asks for the code before the
+user's shell starts. A Ctrl+C at this prompt ends the session.
 
-The same channels are *writable*, so the whole enrolment store is **authenticated**
-with a subkey of that key: a forged enrolment, a seed swapped for a plaintext one or
-an injected bypass code is refused rather than believed. That refusal is the one
-exception to failing open on our own trouble; the reasoning, and the DoS it trades
-for, are in the
-[design doc](docs/esxi-mfa-design.md#sealing-protected-the-read-path-and-left-the-write-path-open).
-The config lives beside the key for the same reason — `EXEMPT_USERS` is policy, and
-policy on a datastore is policy an attacker can edit. Both layers read that one
-list, so exempting an account is a single edit.
+`mfa-profile.sh` is the fallback. `/etc/profile.local` sources it. It is weaker: a
+login shell can skip it with a Ctrl+C. The Ctrl+C must arrive before the script sets
+its trap. We measured this window: about 50 ms after the first output.
+
+**Seeds are sealed at rest.** A key encrypts the TOTP seeds. The key is not on a
+datastore. It is on OSDATA, or on `/bootbank` if the host has no OSDATA. The reason: a
+datastore is readable without a host shell, by
+
+- the Host Client browser,
+- other hosts on the same LUN,
+- the storage layer.
+
+A plaintext seed taken that way is a permanent MFA bypass.
+
+**The store is authenticated.** The same channels can also write to the datastore. So
+a subkey of the sealing key authenticates the whole enrolment store. The host refuses a
+forged enrolment, a seed swapped for a plaintext one, and an injected bypass code. This
+refusal is the one exception to the rule that MFA fails open on its own faults. The
+[design doc](docs/esxi-mfa-design.md#sealing-protected-the-read-path-and-left-the-write-path-open)
+gives the reasons, and the denial of service it trades for.
+
+**The config lives beside the key.** `EXEMPT_USERS` is policy. Policy on a datastore is
+policy an attacker can edit. Both layers read that one list. So one edit exempts an
+account from both layers.
 
 ## What it covers, and what it does not
 
 | Login path | Second factor? |
 | --- | --- |
-| Password SSH (and keyboard-interactive) | **yes** — layer 1 |
-| Physical console / DCUI | **yes** — layer 1 |
-| Public-key SSH with a terminal: a shell, or `ssh -t host 'cmd'` | **yes** — layer 2 |
-| Public-key `ssh host 'cmd'` without a terminal, `scp`, `sftp` | **refused** — no code can be asked, so only keys listed in `EXEMPT_KEYS` and accounts in `EXEMPT_USERS` may; every such session is logged |
-| Web UI / vSphere API | **no** — no prompt channel exists, and hostd cannot load the module |
+| Password SSH, and keyboard-interactive | **Yes.** Layer 1. |
+| Physical console and DCUI | **Yes.** Layer 1. |
+| Public-key SSH with a terminal: a shell, or `ssh -t host 'cmd'` | **Yes.** Layer 2. |
+| Public-key `ssh host 'cmd'` without a terminal, `scp`, `sftp` | **Refused.** The host cannot ask for a code. Only a key in `EXEMPT_KEYS` or an account in `EXEMPT_USERS` can do this. The host logs each of these sessions. |
+| Web UI and vSphere API | **No.** There is no prompt channel, and hostd cannot load the module. |
 
-Unenrolled accounts — including one an attacker adds — are **refused** on SSH and
-the console, but **not** on the Web UI.
+If an account is not enrolled, SSH and the console refuse it. The Web UI admits it. This
+also applies to an account that an attacker adds.
 
 ## Start here
 
-| | |
+| Document | What it gives you |
 | --- | --- |
-| [**INSTALL.md**](INSTALL.md) | Step-by-step install, verification, and rollback. Start here. |
-| [**GOTCHAS.md**](GOTCHAS.md) | Everything ESXi does that will surprise you. Useful even if you never install this. |
-| [docs/esxi-mfa-design.md](docs/esxi-mfa-design.md) | Why this design: threat coverage, the seed-sealing rationale, measured results. |
-| [docs/mfa-runbook.md](docs/mfa-runbook.md) | Day-to-day operation, uninstall, and lockout recovery. |
+| [**INSTALL.md**](INSTALL.md) | Install steps, checks and rollback. Start here. |
+| [**GOTCHAS.md**](GOTCHAS.md) | Each ESXi behaviour that will surprise you. Useful even if you never install this. |
+| [docs/esxi-mfa-design.md](docs/esxi-mfa-design.md) | Why this design: threat coverage, the seed-sealing reason, measured results. |
+| [docs/mfa-runbook.md](docs/mfa-runbook.md) | Daily operation, uninstall, and lockout recovery. |
 | [mfa/README.md](mfa/README.md) | Component map. |
 
 ## Status
 
-Measured on **ESXi 8.0 Update 3, build-24677879**, secure boot off, not domain-joined
-(`mfa/tests/test_login_matrix.py`, 5/5):
+All measurements come from one host: ESXi 8.0 Update 3, build-24677879, secure boot off,
+not joined to a domain. The login matrix test is `mfa/tests/test_login_matrix.py`. It
+passes 5 of 5.
 
 | Path | Result |
 | --- | --- |
-| Password SSH, correct code | one `Verification code:` prompt, session opens |
-| Password SSH, wrong code | 3 retries, then denied |
-| Public-key interactive, correct code | layer 2 prompts, session opens |
-| Public-key interactive, wrong code | session closed |
-| Public-key `ssh host 'cmd'`, `ssh -T`, `scp`, `sftp` | refused, and logged, unless the key is in `EXEMPT_KEYS`; with it listed all four work, and `ssh -t` still asks for a code |
+| Password SSH, correct code | One `Verification code:` prompt. The session opens. |
+| Password SSH, wrong code | 3 retries, then denied. |
+| Public-key interactive, correct code | Layer 2 prompts. The session opens. |
+| Public-key interactive, wrong code | The session closes. |
+| Public-key `ssh host 'cmd'`, `ssh -T`, `scp`, `sftp` | Refused and logged, unless the key is in `EXEMPT_KEYS`. With the key listed, all four work. `ssh -t` still asks for a code. |
 
-Also verified by hand: Web UI logins unchanged; a simulated backdoor account refused
-on SSH but admitted to the Web UI; bypass codes consumed correctly (10/10 → 9/10);
-and the regression test that a public-key session never carries `ESXI_MFA_PASSED`.
+We also checked these by hand:
 
-Since then, on the same host:
+- Web UI logins did not change.
+- SSH refused a simulated backdoor account. The Web UI admitted it.
+- The host consumes bypass codes correctly: 10 of 10 became 9 of 10.
+- A regression test shows that a public-key session never carries `ESXI_MFA_PASSED`.
+
+Later checks on the same host:
 
 | Claim | Result |
 | --- | --- |
-| A VIB built by the bundled `mkvib.py` installs on ESXi | `Operation finished successfully`, and it upgrades in place with no reboot when only the scripts change |
-| The store resists a writer who does not hold the key | forged enrolment, swapped-in plaintext seed, injected bypass code, un-spent bypass code and rewound replay counter all refused (`rc 4`) |
-| A lost key still fails **open**, not closed | `rc 3`, and bypass codes keep working — losing the key must not lock out a host |
-| One config edit exempts an account from both layers | exempt account reaches a shell with no prompt, `root` on the same host is still challenged, un-exempting it denies at layer 1 |
+| A VIB built by the bundled `mkvib.py` installs on ESXi | `Operation finished successfully`. When only the scripts change, it upgrades in place with no reboot. |
+| The store resists a writer who does not hold the key | All refused with `rc 4`: a forged enrolment, a swapped-in plaintext seed, an injected bypass code, an un-spent bypass code, a rewound replay counter. |
+| A lost key fails **open**, not closed | `rc 3`. Bypass codes still work. A lost key must not lock out a host. |
+| One config edit exempts an account from both layers | The exempt account reaches a shell with no prompt. `root` on the same host is still challenged. When you remove the exemption, layer 1 denies the account. |
 
-Off-host suites, runnable anywhere: `test_seed_crypto.py` (47), `test_store_integrity.py`
-(54), `test_layer2_exempt.py` (24), `test_layer2_notty_keys.py` (25),
-`test_layer2_interrupt.py` (14), `test_layer2_gate_repair.py` (12),
-`test_install_sshd.py` (12), `mkvib.py selftest`.
+Off-host test suites run anywhere:
+
+| Suite | Tests |
+| --- | --- |
+| `test_seed_crypto.py` | 47 |
+| `test_store_integrity.py` | 54 |
+| `test_layer2_exempt.py` | 24 |
+| `test_layer2_notty_keys.py` | 25 |
+| `test_layer2_interrupt.py` | 14 |
+| `test_layer2_gate_repair.py` | 12 |
+| `test_install_sshd.py` | 12 |
+| `mkvib.py selftest` | round trip and reproducibility |
 
 ## Known gaps
 
-Stated plainly, because the failure modes matter more than the feature.
+We state these plainly. The failure modes matter more than the feature.
 
-- **Do not install on an AD-joined host.** *Open, unfixed, and untested.* The
-  installer inserts its rule above ESXi's own domain-user carve-out
-  (`sufficient pam_succeed_if.so uid > 10000`), so unenrolled domain users are
-  denied on SSH and the console while still being admitted to the Web UI — an
-  inconsistent lockout of every AD admin, which the installer's safety gate will not
-  warn you about because it only proves that `root` can verify a code. The intended
-  fix (`exempt_uid_above=10000`) is described in
+- **Do not install on a host that is joined to Active Directory.** This gap is open,
+  not fixed and not tested. The installer puts its rule above ESXi's own rule for
+  domain users (`sufficient pam_succeed_if.so uid > 10000`). So SSH and the console
+  deny domain users who are not enrolled. The Web UI still admits them. Every AD admin
+  gets an inconsistent lockout. The installer safety gate does not warn you, because it
+  only proves that `root` can verify a code. The intended fix is
+  `exempt_uid_above=10000`. See
   [the design doc](docs/esxi-mfa-design.md#domain-ad-users-are-blocked-if-unenrolled).
-- **A key in `EXEMPT_KEYS` runs commands with no code.** `ssh host 'cmd'`, `scp`
-  and `sftp` have no terminal to ask on, so key logins of that kind are refused
-  unless the key's fingerprint is listed. A listed key is a complete bypass for
-  whoever holds it: list automation keys and your break-glass key, nothing else.
-  Accounts in `EXEMPT_USERS` pass as well, as they do on every other path.
-  Allowed or refused, each such session is logged (`esximfa: sshd gate: no-tty`).
-  While the sshd gate is missing — secure boot, or ESXi has rebuilt
-  `sshd_config` and it has not been re-added yet — unlisted keys pass again.
-- **The Web UI / vSphere API is password-only**, including for unenrolled accounts.
-  Closing it needs a *signed* VIB installing into `/lib/security`.
-- **Secrets live on the host.** Root can read the seed store and the key, and forge
-  codes. This defends against stolen credentials, not against an already-rooted host.
-- **Datastore write access is a denial of service.** The store cannot be forged, but
-  it can be corrupted, and that refuses SSH and console logins until an operator
-  intervenes. Deliberate: the alternative is believing a forged store. Recovery
-  never goes through the store — break-glass account, public-key `ssh host 'cmd'`,
-  or deleting the PAM line.
-- **Deleting the key as well as writing the store gives a fail-open.** "No key" has
-  to mean "cannot verify" rather than "invalid", or losing the key would lock out
-  the host. That needs reach beyond the datastore, which is why the key is not on
-  one.
-- **`root` is a shared account**, so its seed is shared by everyone who uses it.
-- **An `esxcli system ssh server config set` removes the sshd gate.** The config
-  store rewrites `/etc/ssh/sshd_config` and has no key for `ForceCommand`. The gate
-  comes back at the next boot or with `install.sh --boot`. Until then, only the
-  profile layer guards public-key shells, and a timed Ctrl+C can skip it. Login
-  shells put the gate back after login and after every `esxcli` command, and warn
-  if they cannot. A change made outside a shell (Host Client, vCenter) stays
-  until one of those, the next boot, or `install.sh --sshd`.
-- **Under secure boot, layer 2 does not run at all** (`/etc/profile.local` is
-  skipped) and the boot-time re-apply does not happen — so MFA silently stops
-  enforcing after a reboot.
-- **The installer's safety gate only proves `root` can verify a code**, then enforces
-  for every account.
-- **A reboot without the boot hook fails open.** Safer than lockout, but it means a
-  reboot is a security event worth alerting on.
+- **A key in `EXEMPT_KEYS` runs commands with no code.** `ssh host 'cmd'`, `scp` and
+  `sftp` have no terminal, so the host cannot ask for a code. A key login of this type
+  is refused, unless the key's fingerprint is in `EXEMPT_KEYS`. A listed key is a
+  full bypass. List only automation keys and your break-glass key. An account in
+  `EXEMPT_USERS` also gets through, as on all other paths. The host logs each of these
+  sessions, allowed or refused, with the tag `esximfa: sshd gate: no-tty`. When the
+  sshd gate is missing, unlisted keys get through again. This occurs under secure
+  boot, and after ESXi rebuilds `sshd_config`, until the gate is added again.
+- **The Web UI and the vSphere API use only a password.** This is also true for
+  accounts that are not enrolled. To close it, you need a *signed* VIB that installs
+  into `/lib/security`.
+- **Secrets live on the host.** Root can read the seed store and the key. Root can
+  forge codes. This defends against stolen credentials. It does not defend against a
+  host that is already rooted.
+- **Write access to the datastore is a denial of service.** The store cannot be
+  forged. It can be corrupted. A corrupted store refuses SSH and console logins until
+  an operator intervenes. This is on purpose. The alternative is to believe a forged
+  store. Recovery never goes through the store. Use the break-glass account, use
+  public-key `ssh host 'cmd'`, or delete the PAM line.
+- **An attacker who deletes the key and writes the store gets a fail-open.** "No key"
+  must mean "cannot verify", not "invalid". If it meant "invalid", a lost key would
+  lock out the host. The attacker needs reach beyond the datastore. That is why the key
+  is not on one.
+- **`root` is a shared account.** Everyone who uses `root` shares its seed.
+- **`esxcli system ssh server config set` removes the sshd gate.** This command
+  rewrites `/etc/ssh/sshd_config`. The config store has no key for `ForceCommand`. The
+  gate comes back at the next boot, or when you run `install.sh --boot`. Until then,
+  only `mfa-profile.sh` guards public-key shells, and a timed Ctrl+C can skip it.
+  A login shell adds the gate again after login and after each `esxcli` command. If
+  it cannot, it shows a warning. A change from outside a shell (Host Client,
+  vCenter) stays until one of these events, the next boot, or `install.sh --sshd`.
+- **Under secure boot, layer 2 does not run.** ESXi skips `/etc/profile.local`. The
+  boot-time re-apply also does not happen. So MFA silently stops after a reboot.
+- **The installer safety gate only proves that `root` can verify a code.** Then it
+  enforces MFA for every account.
+- **A reboot without the boot hook fails open.** That is safer than a lockout. But it
+  makes a reboot a security event. Alert on it.
 
 ## Layout
 
 ```
-mfa/esxi/pam_esximfa.c     layer 1 — the PAM module (C; VIB-delivered)
-mfa/esxi/mfa-gate.sh       layer 2 — sshd ForceCommand, prompts before the shell
-mfa/esxi/mfa-profile.sh    layer 2 — the login-shell prompt (console; SSH fallback)
+mfa/esxi/pam_esximfa.c     layer 1: the PAM module (C; delivered by VIB)
+mfa/esxi/mfa-gate.sh       layer 2: sshd ForceCommand, asks before the shell starts
+mfa/esxi/mfa-profile.sh    layer 2: the login-shell prompt (console; SSH fallback)
 mfa/esxi/esximfa           enrol / verify / status / config-check / reseal / migrate,
                            seed sealing, store authentication, QR
 mfa/esxi/qrcode_mini.py    pure-Python QR encoder (ESXi has no qrcode module)
 mfa/esxi/install.sh        wiring, with the safety gate; --boot re-applies at boot
 mfa/esxi/uninstall.sh      removes enforcement; --purge also deletes the store, the
                            key and the config
-mfa/build-vib.sh           compile the module and package the VIB
-mfa/mkvib.py               VIB + offline-bundle packager (see below)
+mfa/build-vib.sh           compiles the module and packages the VIB
+mfa/mkvib.py               VIB and offline-bundle packager (see below)
 mfa/tests/                 seed sealing, store authentication, layer-2 exemption,
                            interrupts and gate repair, sshd wiring, QR decode,
                            host login-path matrix
-docs/                      design rationale and operational runbook
+docs/                      design reasons and the operational runbook
 ```
 
-Nothing here needs anything outside ESXi's own stdlib: Python 3.11 and busybox are
-already on the host, and the helper is stdlib-only on purpose — there is no pip on
-ESXi, and the PAM module execs the helper with a scrubbed `PATH`.
+Nothing here needs anything outside ESXi's own stdlib. Python 3.11 and busybox are
+already on the host. The helper uses only the stdlib, on purpose. There is no pip on
+ESXi. The PAM module runs the helper with a scrubbed `PATH`.
 
-### `mkvib.py` may be the most reusable thing here
+### `mkvib.py` may be the most reusable part
 
-Building a VIB normally means `vibauthor`, which is an x86-64 RPM from the ESXi 5.x
-era. `mfa/mkvib.py` builds VIBs and offline bundles in **pure stdlib Python**, on
-any platform, with no VMware tooling — and it is standalone, so lift it out if the
+To build a VIB, you normally need `vibauthor`. That is an x86-64 RPM from the ESXi 5.x
+era. `mfa/mkvib.py` builds VIBs and offline bundles in pure stdlib Python. It runs on
+any platform. It needs no VMware tools. It is standalone, so you can lift it out if the
 MFA is not what you came for:
 
 ```sh
 python3 mkvib.py build --spec spec.json --root payload/ --out dist/
 python3 mkvib.py dissect <file.vib|bundle.zip>    # verify a package, ours or not
-python3 mkvib.py selftest                         # round-trip + reproducibility
+python3 mkvib.py selftest                         # round trip + reproducibility
 ```
 
-The format was reverse-engineered from a published `CommunitySupported` VIB rather
-than from documentation, and all three payload checksum schemes were confirmed by
-recomputing them against that artefact — the header comment records exactly which
-one. Builds are byte-reproducible (`SOURCE_DATE_EPOCH` honoured), and its output has
-been **installed on a real ESXi 8.0U3 host**, not just self-verified. It does not
-sign, because `PartnerSupported` and above are signed by Broadcom and cannot be
-self-served.
+We reverse-engineered the format from a published `CommunitySupported` VIB, not from
+documentation. We confirmed all three payload checksum schemes: we recomputed each one
+against that artefact and got a match. The header comment records which one. Builds are
+byte-reproducible, and the build honours `SOURCE_DATE_EPOCH`. We installed its output
+on a real ESXi 8.0U3 host. It is not only self-verified. It does not sign, because Broadcom signs
+`PartnerSupported` and above, and you cannot do that yourself.
 
 ## Support and contributions
 
-**There is no support.** Issues and pull requests may go unanswered; treat this as a
-published artefact rather than a maintained project. If you fork it and take it
-somewhere better, we would genuinely like to hear about it.
+**There is no support.** Issues and pull requests may get no answer. Treat this as a
+published artefact, not a maintained project. If you fork it and take it somewhere
+better, we would like to hear about it.
 
-If you find a security problem *in this code*, please open an issue describing it —
-there is no private disclosure channel for a proof-of-concept, and anyone deploying
-it should be able to see the finding.
+If you find a security problem *in this code*, open an issue that describes it. There
+is no private disclosure channel for a proof of concept. Anyone who deploys it should
+be able to see the finding.
 
 ## License
 
-[Apache License 2.0](LICENSE). Note the disclaimer of warranty in section 7 — it is
-not boilerplate here, it is the point.
+[Apache License 2.0](LICENSE). Note the disclaimer of warranty in section 7. It is not
+boilerplate here. It is the point.
