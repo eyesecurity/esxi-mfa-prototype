@@ -121,6 +121,12 @@ info still go to the code prompt. While the gate is missing from `sshd_config`, 
 listed key with a terminal is asked for a code by the profile hook: there is no
 `exposeauthinfo` then, so nothing can tell which key was used.
 
+Measured on 8.0U3 build-24677879, fresh install: the listed key opened a shell and
+ran `ssh -t host 'cmd'` with no prompt, each logged `tty ALLOW exempt`; an unlisted
+key was asked for a code, opened a shell with the right one and was closed after
+three wrong ones; after `esxcli system ssh server config set` removed the gate, the
+listed key was asked for a code by the profile hook.
+
 Measured on 8.0U3: unlisted key refused on `ssh host 'cmd'`, `ssh -T`, `scp` and
 `sftp` (modern `scp` runs over the sftp subsystem, and is logged as `sftp-server`);
 listed key allowed on all four; either key still asked for a code with a terminal

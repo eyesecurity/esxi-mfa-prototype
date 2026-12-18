@@ -67,8 +67,13 @@ HELPER = "/opt/esximfa/bin/esximfa"
 # Asked of the helper, not hardcoded: OSDATA on most hosts, the datastore on a host
 # with none. ESXI_STORE overrides.
 STORE = os.environ.get("ESXI_STORE") or "$(%s storepath)" % HELPER
+# No connection sharing: with ControlMaster in the user's ssh config, the harness's
+# own `ssh -i KEY` calls would ride on whatever login is open, authenticated with
+# that login's key. During an ESXI_OTHER_KEY session that is the unlisted key, the
+# gate refuses it, and the code computed from the store it could not read is wrong.
+NO_MUX = ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
 SSH_BASE = ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-            "-o", "LogLevel=ERROR"]
+            "-o", "LogLevel=ERROR"] + NO_MUX
 
 results = []
 
@@ -76,7 +81,7 @@ results = []
 def esxi(cmd):
     return subprocess.run(
         ["ssh", "-i", KEY, "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
-         "-o", "LogLevel=ERROR", "root@" + ESXI, cmd],
+         "-o", "LogLevel=ERROR"] + NO_MUX + ["root@" + ESXI, cmd],
         capture_output=True, text=True).stdout.strip()
 
 
