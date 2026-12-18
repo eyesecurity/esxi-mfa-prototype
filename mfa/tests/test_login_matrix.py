@@ -23,8 +23,10 @@ over the same `ssh host 'cmd'` channel this harness already relies on, and the r
 helper is imported to do the unsealing rather than reimplementing it here.
 
 That channel has no terminal, so ESXI_KEY must be listed in EXEMPT_KEYS on the
-host. ESXI_OTHER_KEY, if given, is a second root key that is NOT listed, to show
-that one is refused on the same channel.
+host. A listed key also opens a shell without a code, so the layer 2 code prompt
+is tested with ESXI_OTHER_KEY: a second root key that is NOT listed. It is also
+used to show that an unlisted key is refused without a terminal. Without it, the
+code prompt is not tested.
 
 Usage:  ESXI_HOST=<host> ESXI_KEY=<root-ssh-key> ESXI_ROOTPW=<password> \
             [ESXI_OTHER_KEY=<unlisted-root-key>] python3 test_login_matrix.py
@@ -65,8 +67,13 @@ HELPER = "/opt/esximfa/bin/esximfa"
 # Asked of the helper, not hardcoded: OSDATA on most hosts, the datastore on a host
 # with none. ESXI_STORE overrides.
 STORE = os.environ.get("ESXI_STORE") or "$(%s storepath)" % HELPER
+# No connection sharing: with ControlMaster in the user's ssh config, the harness's
+# own `ssh -i KEY` calls would ride on whatever login is open, authenticated with
+# that login's key. During an ESXI_OTHER_KEY session that is the unlisted key, the
+# gate refuses it, and the code computed from the store it could not read is wrong.
+NO_MUX = ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
 SSH_BASE = ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-            "-o", "LogLevel=ERROR"]
+            "-o", "LogLevel=ERROR"] + NO_MUX
 
 results = []
 
@@ -74,7 +81,7 @@ results = []
 def esxi(cmd):
     return subprocess.run(
         ["ssh", "-i", KEY, "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
-         "-o", "LogLevel=ERROR", "root@" + ESXI, cmd],
+         "-o", "LogLevel=ERROR"] + NO_MUX + ["root@" + ESXI, cmd],
         capture_output=True, text=True).stdout.strip()
 
 
@@ -155,7 +162,8 @@ def fresh_code(user="root", timeout=70):
     raise RuntimeError("no fresh TOTP window within %ds" % timeout)
 
 
-def drive(label, argv, code_supplier, expect_session, post_login=None, timeout=75):
+def drive(label, argv, code_supplier, expect_session, post_login=None, timeout=75,
+          expect_prompts=None):
     """Run a login through a pty, answering code and password prompts in any order."""
     pid, fd = pty.fork()
     if pid == 0:
@@ -211,7 +219,7 @@ def drive(label, argv, code_supplier, expect_session, post_login=None, timeout=7
 
     txt = buf.decode(errors="replace")
     got = "MARKER_IN" in txt
-    ok = got == expect_session
+    ok = got == expect_session and (expect_prompts is None or nprompt == expect_prompts)
     results.append(ok)
     print("  %-44s prompts=%d session=%-5s %s"
           % (label, nprompt, got, "PASS" if ok else "FAIL"))
@@ -237,13 +245,26 @@ drive("password login, wrong code -> denied",
 
 print()
 print("=== layer 2: pubkey interactive login shell (auth stack skipped entirely) ===")
-drive("pubkey interactive, correct code",
-      ["ssh", "-tt", "-i", KEY] + SSH_BASE + ["root@" + ESXI],
-      fresh_code, True, post_login="echo MARKER_IN; exit")
+# The code prompt needs a key that is NOT in EXEMPT_KEYS: a listed key opens a
+# shell without one, which is checked below.
+if OTHER_KEY:
+    drive("pubkey interactive, unlisted key, correct code",
+          ["ssh", "-tt", "-i", OTHER_KEY] + SSH_BASE + ["root@" + ESXI],
+          fresh_code, True, post_login="echo MARKER_IN; exit", expect_prompts=1)
 
-drive("pubkey interactive, wrong code -> session closed",
+    drive("pubkey interactive, unlisted key, wrong code -> closed",
+          ["ssh", "-tt", "-i", OTHER_KEY] + SSH_BASE + ["root@" + ESXI],
+          lambda: "000000", False, post_login="echo MARKER_IN; exit", timeout=45)
+else:
+    print("  (ESXI_OTHER_KEY not set: the layer 2 code prompt is not tested)")
+
+drive("pubkey interactive, key in EXEMPT_KEYS -> no code",
       ["ssh", "-tt", "-i", KEY] + SSH_BASE + ["root@" + ESXI],
-      lambda: "000000", False, post_login="echo MARKER_IN; exit", timeout=45)
+      lambda: "000000", True, post_login="echo MARKER_IN; exit", timeout=45,
+      expect_prompts=0)
+drive("pubkey ssh -t host 'cmd', key in EXEMPT_KEYS -> no code",
+      ["ssh", "-tt", "-i", KEY] + SSH_BASE + ["root@" + ESXI, CMD],
+      lambda: "000000", True, timeout=45, expect_prompts=0)
 
 print()
 print("=== pubkey without a terminal: EXEMPT_KEYS only ===")

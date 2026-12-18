@@ -465,7 +465,7 @@ purpose. This must not occur on a new installation.
 Do a check of each path that you use, not only of your current path:
 
 ```sh
-# public-key interactive — expect layer 2 to prompt
+# public-key interactive, key not yet in EXEMPT_KEYS — expect layer 2 to prompt
 ssh -i <key> root@<esxi-host>
 
 # Ctrl+C at that prompt — expect "MFA interrupted — closing session."
@@ -507,15 +507,22 @@ Then, from your workstation:
 
 ```sh
 ssh -i <key> root@<esxi-host> 'echo ok'      # now prints ok
+ssh -i <key> root@<esxi-host>                # a shell, with no code prompt
 ```
+
+A listed key is not asked for a code with a terminal either: a shell and `ssh -t`
+open without a prompt. It could already run any command, so this gives it nothing
+more. Other keys are still asked.
 
 To list more than one key, put a comma between them. A person who holds a listed key
 gets root with no code. So list only automation keys and your break-glass key.
 
-The host logs each key login without a terminal, allowed or refused:
+The host logs each key login without a terminal, allowed or refused, and each
+login with a terminal that a listed key let through:
 
 ```
 esximfa: sshd gate: no-tty ALLOW exempt key=SHA256:nThbg6kX... user=root from=10.0.0.5 cmd=echo ok
+esximfa: sshd gate: tty ALLOW exempt key=SHA256:nThbg6kX... user=root from=10.0.0.5 cmd=(shell)
 esximfa: sshd gate: no-tty DENY user=root from=10.0.0.9 key=SHA256:q2Lr0bWm... cmd=cat /etc/shadow
 ```
 
@@ -661,7 +668,7 @@ vi $(/opt/esximfa/bin/esximfa confpath)
 | `BYPASS_CODE_COUNT` | `10` | |
 | `THROTTLE_MAX_FAILS` | `10` | The number of wrong codes before the host throttles TOTP. Bypass codes continue to work during throttling, on purpose. |
 | `THROTTLE_WINDOW` | `900` | Seconds. |
-| `EXEMPT_KEYS` | *(none)* | SSH keys that can run commands with no terminal (`ssh host 'cmd'`, `scp`, `sftp`). See [Step 6](#allow-your-emergency-key). Use `SHA256:` fingerprints, as `ssh-keygen -lf` shows them, with commas between them. Any other character makes the full list void. A listed key is a full bypass for the person who holds it. |
+| `EXEMPT_KEYS` | *(none)* | SSH keys that log in with no code: commands with no terminal (`ssh host 'cmd'`, `scp`, `sftp`), and shells and `ssh -t`. See [Step 6](#allow-your-emergency-key). Use `SHA256:` fingerprints, as `ssh-keygen -lf` shows them, with commas between them. Any other character makes the full list void. A listed key is a full bypass for the person who holds it. |
 | `EXEMPT_USERS` | `vpxuser,dcui` | Accounts that **both** layers exempt. See [Step 7](#step-7-create-a-break-glass-account). Use account names only. If the value has other characters, the host refuses it and uses the default. An exemption is a full, permanent bypass for that account, on all paths that the two layers cover. |
 | `ON_TAMPER` | `deny` | What the host does when the key does not authenticate the store. `deny` refuses logins. `allow` changes this to fail open. Use `allow` on hosts where a lockout is the larger risk. |
 | `ALLOW_PLAINTEXT_SEEDS` | `0` | Accept plaintext seeds from before sealing. This is off, because a writer does not need the key to write a plaintext entry. To upgrade, use `esximfa migrate`. |

@@ -82,9 +82,11 @@ flowchart TD
     L1 -->|correct code| MARK[Session is marked as verified]
     L1 -->|wrong code 3 times| DENY[Login denied]
     MARK --> SHELL1[Shell opens with no second prompt]
-    NOPAM --> C{Session has a terminal?}
+    NOPAM --> KEYX{Key in EXEMPT_KEYS?}
+    KEYX -->|yes| RUNX[Shell or command runs with no code, logged]
+    KEYX -->|no| C{Session has a terminal?}
     C -->|yes: a shell, or ssh -t host cmd| L2[Layer 2: sshd gate asks for a code]
-    C -->|no: ssh host cmd, scp, sftp| KEYS{Key in EXEMPT_KEYS, or account in EXEMPT_USERS?}
+    C -->|no: ssh host cmd, scp, sftp| KEYS{Account in EXEMPT_USERS?}
     KEYS -->|yes| RUN[Command runs, logged]
     KEYS -->|no| REFUSE[Refused, logged]
     L2 -->|correct code| SHELL2[Shell opens]
@@ -93,7 +95,8 @@ flowchart TD
 
 Key takeaway: layer 1 catches every password login. Layer 2 catches a public-key login
 that has a terminal. A public-key login without a terminal gets no prompt. It is
-refused, unless its key is in `EXEMPT_KEYS` or its account is in `EXEMPT_USERS`.
+refused, unless its key is in `EXEMPT_KEYS` or its account is in `EXEMPT_USERS`. A key
+in `EXEMPT_KEYS` gets no prompt with a terminal either.
 
 **Layer 1 is `pam_esximfa.so`.** It is the first rule of the `auth` stack in
 `/etc/pam.d/system-auth-tally`. It asks `Verification code:` through the PAM
@@ -163,7 +166,7 @@ account from both layers.
 | --- | --- |
 | Password SSH, and keyboard-interactive | **Yes.** Layer 1. |
 | Physical console and DCUI | **Yes.** Layer 1. |
-| Public-key SSH with a terminal: a shell, or `ssh -t host 'cmd'` | **Yes.** Layer 2. |
+| Public-key SSH with a terminal: a shell, or `ssh -t host 'cmd'` | **Yes.** Layer 2. A key in `EXEMPT_KEYS` is not asked. |
 | Public-key `ssh host 'cmd'` without a terminal, `scp`, `sftp` | **Refused.** The host cannot ask for a code. Only a key in `EXEMPT_KEYS` or an account in `EXEMPT_USERS` can do this. The host logs each of these sessions. |
 | Web UI and vSphere API | **No.** There is no prompt channel, and hostd cannot load the module. |
 
@@ -192,7 +195,8 @@ passes 5 of 5.
 | Password SSH, wrong code | 3 retries, then denied. |
 | Public-key interactive, correct code | Layer 2 prompts. The session opens. |
 | Public-key interactive, wrong code | The session closes. |
-| Public-key `ssh host 'cmd'`, `ssh -T`, `scp`, `sftp` | Refused and logged, unless the key is in `EXEMPT_KEYS`. With the key listed, all four work. `ssh -t` still asks for a code. |
+| Public-key `ssh host 'cmd'`, `ssh -T`, `scp`, `sftp` | Refused and logged, unless the key is in `EXEMPT_KEYS`. With the key listed, all four work. |
+| Public-key interactive and `ssh -t`, key in `EXEMPT_KEYS` | No prompt. The session opens and is logged as `tty ALLOW exempt`. An unlisted key is still asked for a code. |
 
 We also checked these by hand:
 
@@ -239,12 +243,15 @@ We state these plainly. The failure modes matter more than the feature.
   only proves that `root` can verify a code. The intended fix is
   `exempt_uid_above=10000`. See
   [the design doc](docs/esxi-mfa-design.md#domain-ad-users-are-blocked-if-unenrolled).
-- **A key in `EXEMPT_KEYS` runs commands with no code.** `ssh host 'cmd'`, `scp` and
+- **A key in `EXEMPT_KEYS` logs in with no code.** `ssh host 'cmd'`, `scp` and
   `sftp` have no terminal, so the host cannot ask for a code. A key login of this type
   is refused, unless the key's fingerprint is in `EXEMPT_KEYS`. A listed key is a
-  full bypass. List only automation keys and your break-glass key. An account in
+  full bypass: it also opens a shell, or runs `ssh -t`, with no code. That gives it
+  nothing more, because it can already run any command. List only automation keys
+  and your break-glass key. An account in
   `EXEMPT_USERS` also gets through, as on all other paths. The host logs each of these
-  sessions, allowed or refused, with the tag `esximfa: sshd gate: no-tty`. When the
+  sessions, allowed or refused, with the tag `esximfa: sshd gate: no-tty` or
+  `esximfa: sshd gate: tty`. When the
   sshd gate is missing, unlisted keys get through again. This occurs under secure
   boot, and after ESXi rebuilds `sshd_config`, until the gate is added again.
 - **The Web UI and the vSphere API use only a password.** This is also true for
