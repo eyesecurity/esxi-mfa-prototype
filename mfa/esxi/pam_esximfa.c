@@ -54,7 +54,8 @@
  * — and the Web UI is password-only by design. The helper therefore authenticates
  * the whole store with a subkey of the seed key, and rc 4 means the content was
  * not produced by a holder of that key: a forged enrolment, a plaintext seed
- * substituted for a sealed one, or an injected bypass hash. Failing open there
+ * substituted for a sealed one, an injected bypass hash, or a file that is not a
+ * store at all (`{}`, empty, not JSON, a directory). Failing open there
  * would grant exactly what the forgery was for, so it is a denial. The operator's
  * routes back in are unaffected: exempt accounts short-circuit above this,
  * public-key `ssh host 'cmd'` never enters the auth stack, and the PAM line itself

@@ -257,6 +257,10 @@ check_store_tag() {
 		log "WARNING: the enrolment store FAILED authentication — it was modified"
 		log "         by something that does not hold the seed key. Logins are"
 		log "         refused. Treat as an incident; see esximfa status." ;;
+	*MALFORMED*)
+		log "WARNING: the enrolment store is MALFORMED — the file is present but is"
+		log "         not a store (empty, not JSON, or a directory). Logins are"
+		log "         refused. Treat as an incident; see esximfa status." ;;
 	esac
 }
 

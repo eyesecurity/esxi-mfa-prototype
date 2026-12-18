@@ -11,8 +11,9 @@ Exit codes from `verify` are the contract with the PAM module:
     0  accepted        code was a valid TOTP or an unused bypass code
     1  rejected        wrong code
     2  not enrolled    no secret for this user
-    3  internal error  store unreadable, clock unusable, etc.
-    4  store untrusted the store is not authenticated by the seed key
+    3  internal error  I/O fault reading the store, key missing, etc.
+    4  store untrusted the store is not authenticated by the seed key, or is
+                       present but malformed (empty, not JSON, wrong shape)
 
 The distinction between 1 and 3 is what lets the module fail *closed* on a wrong
 code but *open* on its own malfunction — a broken store must not lock every
@@ -142,6 +143,19 @@ class TamperError(Exception):
     "malfunction, fail open" signal, and a forged store must never be routed into
     that path. Every command that reads the store handles this explicitly, ahead of
     its RuntimeError and Exception handlers.
+    """
+
+
+class MalformedStoreError(TamperError):
+    """The store file is present but is not a store: empty, not JSON, the wrong
+    shape, or not a file at all.
+
+    A TamperError on purpose. Anyone who can write the store can write `{}`, and
+    that needs no key. When this was a RuntimeError it took the rc 3 path, which
+    the PAM module turns into PAM_SUCCESS before it prompts: a stolen password plus
+    an upload through the Host Client was a full bypass (issue #10). An absent
+    store is a different state, and stays one: nobody is enrolled, so probe says
+    rc 2 and the layers refuse the account as unenrolled.
     """
 
 
@@ -309,15 +323,33 @@ def verify_store(data):
 
 
 def read_store(verify=True):
+    """The parsed store. Raises MalformedStoreError (a TamperError) when the file
+    is present but is not a store, and RuntimeError only for a real I/O fault.
+
+    The malformed check runs even with verify=False and even with no key: it needs
+    no key to see, and no command should treat such a file as a store.
+    """
+    path = store_path()
     try:
-        with open(store_path()) as fh:
-            data = json.load(fh)
+        with open(path, "rb") as fh:
+            raw = fh.read()
     except FileNotFoundError:
         return {"users": {}}
-    except (OSError, ValueError) as exc:
+    except IsADirectoryError:
+        # The Host Client datastore browser can create a folder by this name.
+        raise MalformedStoreError("%s is a directory, not a store" % path)
+    except OSError as exc:
         raise RuntimeError("store unreadable: %s" % exc)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError as exc:            # includes UnicodeDecodeError
+        raise MalformedStoreError(
+            "%s is MALFORMED (%s). Something wrote content that is not an "
+            "enrolment store. Treat it as tampering." % (path, exc))
     if not isinstance(data, dict) or not isinstance(data.get("users"), dict):
-        raise RuntimeError("store %s is malformed" % store_path())
+        raise MalformedStoreError(
+            "%s is MALFORMED: it has no 'users' table. Something wrote content "
+            "that is not an enrolment store. Treat it as tampering." % path)
     if verify:
         verify_store(data)
     return data
@@ -904,7 +936,8 @@ def cmd_verify(args):
 
 
 def cmd_probe(args):
-    """probe <user> — is this account enrolled? 0 = yes, 2 = no, 3 = error.
+    """probe <user> — is this account enrolled? 0 = yes, 2 = no, 3 = error,
+    4 = store untrusted or malformed.
 
     Separate from `verify` on purpose. Callers need to distinguish "no seed" from
     "wrong code" *before* prompting, and doing that by submitting a junk code to
@@ -944,14 +977,26 @@ def cmd_test(args):
 def cmd_status(args):
     # verify=False so that status still works on a store it is about to report as
     # untrusted — diagnosing that state is the whole point of the command.
+    # install.sh and uninstall.sh both parse this exact first line to locate the
+    # store directory. Keep its shape, and print it before the store is read, so
+    # they still find the directory when the store in it is malformed.
     try:
-        store = read_store(verify=False)
+        print("store: %s" % store_path())
     except RuntimeError as exc:
         print("esximfa: %s" % exc, file=sys.stderr)
         return 3
-    # install.sh and uninstall.sh both parse this exact first line to locate the
-    # store directory. Keep its shape.
-    print("store: %s" % store_path())
+    try:
+        store = read_store(verify=False)
+    except MalformedStoreError as exc:
+        print("tag:   *** MALFORMED — the store is not an enrolment store ***")
+        print("       %s" % exc)
+        print("       logins are refused (ON_TAMPER=deny). Treat this as an "
+              "incident. To recover,")
+        print("       move the file aside, then re-enrol: esximfa enroll <user>")
+        return 4
+    except RuntimeError as exc:
+        print("esximfa: %s" % exc, file=sys.stderr)
+        return 3
     try:
         print("conf:  %s" % conf_path())
     except RuntimeError as exc:
@@ -1158,6 +1203,11 @@ def cmd_reseal(args):
                 alert("reseal --force on a store with an invalid tag: blessing "
                       "content that was modified without the key")
             write_store(store)
+    except TamperError as exc:
+        # Only a malformed store gets here (verify=False). There is nothing in it
+        # to bless, so --force does not apply.
+        print("esximfa: %s" % exc, file=sys.stderr)
+        return 4
     except (OSError, RuntimeError) as exc:
         print("esximfa: %s" % exc, file=sys.stderr)
         return 3

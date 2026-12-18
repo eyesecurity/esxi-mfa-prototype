@@ -237,6 +237,113 @@ finally:
     h.close()
 
 # =====================================================================
+print("\n=== a malformed store is refused, not failed open (issue #10) ===")
+#
+# Uploading `{}` through the Host Client datastore browser used to be a full
+# bypass: read_store() raised RuntimeError, probe and verify turned that into rc 3,
+# and the PAM module returns PAM_SUCCESS on rc 3 without prompting. Content that is
+# present but is not a store is exactly what a store-writer can produce, so it has
+# to take the same path as a forged one.
+
+MALFORMED = [
+    ("{}", "{}"),
+    ("[]", "[]"),
+    ("not json", "not json"),
+    ("an empty file", ""),
+    ("a truncated store", '{"users": {"root": {"secret_enc": "'),
+    ("users that is not a dict", '{"users": []}'),
+    ("JSON null", "null"),
+    ("invalid UTF-8", b"\xff\xfe\x00{"),
+]
+
+
+def malformed_host(content):
+    h = Host()
+    secret, codes = h.enroll("root")
+    path = MFA.store_path()
+    with open(path, "wb") as fh:
+        fh.write(content if isinstance(content, bytes) else content.encode())
+    return h, secret, codes
+
+
+for label, content in MALFORMED:
+    h, secret, codes = malformed_host(content)
+    try:
+        rc_p = MFA.cmd_probe(["root"])
+        rc_v = MFA.cmd_verify(["root", code_for(secret)])
+        check("%s: probe and verify deny (rc 4)" % label,
+              rc_p == 4 and rc_v == 4, "probe=%d verify=%d" % (rc_p, rc_v))
+    finally:
+        h.close()
+
+h, secret, codes = malformed_host("{}")
+try:
+    # An unenrolled account must not get through either: with a malformed store
+    # probe used to return rc 3, never rc 2, so "refuse unenrolled" never fired.
+    rc = MFA.cmd_probe(["newadmin"])
+    check("{}: an unenrolled account is denied too", rc == 4, "rc=%d" % rc)
+    rc = MFA.cmd_verify(["root", codes[0]])
+    check("{}: a bypass code is denied, not consumed", rc == 4, "rc=%d" % rc)
+    rc = MFA.cmd_enroll(["root", "--force"])
+    check("{}: enrol refuses to overwrite it", rc == 4, "rc=%d" % rc)
+    rc = MFA.cmd_reseal([])
+    check("{}: reseal refuses it", rc == 4, "rc=%d" % rc)
+    rc = MFA.cmd_reseal(["--force"])
+    check("{}: reseal --force refuses it too", rc == 4, "rc=%d" % rc)
+    rc = MFA.cmd_migrate([])
+    check("{}: migrate refuses it", rc == 4, "rc=%d" % rc)
+    rc = MFA.cmd_unenroll(["root"])
+    check("{}: unenroll refuses it", rc == 4, "rc=%d" % rc)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), \
+            contextlib.redirect_stderr(io.StringIO()):
+        rc = MFA.cmd_status([])
+    first = out.getvalue().splitlines()[0] if out.getvalue() else ""
+    check("{}: status still prints the store line first",
+          first == "store: %s" % MFA.store_path(), repr(first))
+    check("{}: status says MALFORMED and exits 4",
+          rc == 4 and "MALFORMED" in out.getvalue(), "rc=%d" % rc)
+    h.write_conf("ON_TAMPER=allow\n")
+    rc = MFA.cmd_probe(["root"])
+    check("{}: ON_TAMPER=allow still opts out (rc 3)", rc == 3, "rc=%d" % rc)
+finally:
+    h.close()
+
+h, secret, codes = malformed_host("{}")
+try:
+    h.drop_key()
+    rc = MFA.cmd_probe(["root"])
+    check("{} with no key: still denied (malformed needs no key to see)",
+          rc == 4, "rc=%d" % rc)
+finally:
+    h.close()
+
+h = Host()
+try:
+    # The Host Client datastore browser can create a folder. A directory where
+    # the store should be is not "missing" and not an I/O fault.
+    secret, _ = h.enroll("root")
+    os.remove(MFA.store_path())
+    os.mkdir(MFA.store_path())
+    rc_p = MFA.cmd_probe(["root"])
+    rc_v = MFA.cmd_verify(["root", code_for(secret)])
+    check("a directory named store.json is denied",
+          rc_p == 4 and rc_v == 4, "probe=%d verify=%d" % (rc_p, rc_v))
+finally:
+    h.close()
+
+h = Host()
+try:
+    # Absent is a different state from malformed: nobody is enrolled, so probe
+    # answers rc 2 and the layers refuse the account as unenrolled.
+    MFA.create_key()
+    rc = MFA.cmd_probe(["root"])
+    check("an absent store still reads as 'not enrolled' (rc 2)", rc == 2,
+          "rc=%d" % rc)
+finally:
+    h.close()
+
+# =====================================================================
 print("\n=== upgrade paths: reseal and migrate ===")
 
 h = Host()
