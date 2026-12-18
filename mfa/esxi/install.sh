@@ -215,11 +215,12 @@ ON_TAMPER=deny
 # else is rejected by the installer, because PAM splits this into module
 # arguments. Layer 2 reads this same list, so one edit covers both layers.
 #EXEMPT_USERS=vpxuser,dcui
-# SSH keys allowed to run commands with no terminal (`ssh host 'cmd'`, scp,
-# sftp), where no code can be asked. Comma-separated SHA256 fingerprints, as
-# printed by `ssh-keygen -lf`. Every other key gets a code prompt with a
-# terminal and is refused without one. List your automation keys and your
-# break-glass key here — anyone holding one has root without a code.
+# SSH keys that log in without a code: commands with no terminal (`ssh host
+# 'cmd'`, scp, sftp), where no code can be asked, and shells and `ssh -t` too.
+# Comma-separated SHA256 fingerprints, as printed by `ssh-keygen -lf`. Every
+# other key gets a code prompt with a terminal and is refused without one. List
+# your automation keys and your break-glass key here — anyone holding one has
+# root without a code.
 #EXEMPT_KEYS=SHA256:...
 EOF
 		chmod 0600 "$canon"
@@ -452,8 +453,8 @@ patch_sshd() {
 	log "sshd: gate added to $SSHD_CONFIG"
 }
 
-# Every authorized key on the host, marked with whether EXEMPT_KEYS lets it run
-# commands without a terminal. Reads the applied config, as the gate does.
+# Every authorized key on the host, marked with whether EXEMPT_KEYS lets it log in
+# without a code. Reads the applied config, as the gate does.
 list_keys() {
 	keygen=/usr/lib/vmware/openssh/bin/ssh-keygen
 	exempt_keys=$(sed -n 's/^EXEMPT_KEYS=//p' "$CONF" 2>/dev/null | sed 's/"//g' | sed -n '1p')
@@ -615,6 +616,7 @@ echo "  alone, including for accounts that are not enrolled."
 echo
 echo "  Key logins without a terminal ('ssh host cmd', scp, sftp) cannot be"
 echo "  asked for a code, so they are refused unless the key is in EXEMPT_KEYS."
+echo "  A listed key is not asked for a code with a terminal either."
 echo "  Keys allowed on this host, and their fingerprints:"
 list_keys
 echo "  To allow one: add 'EXEMPT_KEYS=SHA256:...' to the config below, then run"

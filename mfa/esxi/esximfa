@@ -1567,8 +1567,9 @@ def cmd_config_check(args):
         bad = sorted({c for c in keys if c not in _KEY_CHARS})
         if bad:
             report("ERROR", "EXEMPT_KEYS contains %s, so mfa-gate.sh ignores the "
-                            "whole value and every key login without a terminal "
-                            "is refused." % ", ".join(repr(c) for c in bad))
+                            "whole value: every key login without a terminal "
+                            "is refused, and every key with a terminal is asked "
+                            "for a code." % ", ".join(repr(c) for c in bad))
         else:
             for fp in (k for k in keys.split(",") if k):
                 if not _KEY_FP.match(fp):

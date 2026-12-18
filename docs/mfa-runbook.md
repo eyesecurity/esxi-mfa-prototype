@@ -258,15 +258,20 @@ exempt. Fingerprints are the `SHA256:` form `ssh-keygen -lf` prints; any charact
 outside that form voids the whole list (`config-check` says so), and only the first
 `EXEMPT_KEYS=` line is read.
 
-What it costs: a listed key is root with no second factor, on every channel without
-a terminal. Treat it like the break-glass password — one emergency key, kept
-off-host, plus the automation keys you cannot do without. A key with a terminal
-(`ssh -t`, or a shell) is still asked for a code, listed or not.
+What it costs: a listed key is root with no second factor, on every SSH channel.
+Treat it like the break-glass password — one emergency key, kept off-host, plus the
+automation keys you cannot do without. A listed key with a terminal (`ssh -t`, or a
+shell) is not asked for a code either; it can already run any command without one.
+An unlisted key with a terminal is asked. While ESXi has removed the gate from
+`sshd_config` (until the next login or boot puts it back), a listed key with a
+terminal is asked too.
 
-Every key session without a terminal goes to syslog, allowed or refused:
+Every key session without a terminal goes to syslog, allowed or refused, and so does
+every shell a listed key opens:
 
 ```
 esximfa: sshd gate: no-tty ALLOW exempt key=SHA256:... user=root from=<ip> cmd=...
+esximfa: sshd gate: tty ALLOW exempt key=SHA256:... user=root from=<ip> cmd=(shell)
 esximfa: sshd gate: no-tty DENY user=root from=<ip> key=SHA256:... cmd=...
 ```
 
@@ -485,7 +490,7 @@ lock you out.
 
 ### 4.1 Disarm over SSH (~30 seconds)
 
-**A key in `EXEMPT_KEYS` runs commands with no code** — see
+**A key in `EXEMPT_KEYS` logs in with no code** — see
 [§1.6](#16-emergency-and-automation-keys--exempt_keys). That is your emergency
 channel, and it only works if you listed the key *before* the emergency:
 
@@ -507,9 +512,10 @@ connection from inetd, so it reads the edited `sshd_config` straight away.
 
 Two things that will trip you up:
 
-- **Use the `ssh host 'cmd'` form, without `-t`.** An interactive `ssh root@<esxi>`,
-  or any session with a terminal, triggers layer 2 and will ask you for a code. The
-  one-shot command form does not — for a listed key. An unlisted key is refused with
+- **Use the `ssh host 'cmd'` form, without `-t`.** A listed key also opens an
+  interactive shell without a code, but only while the sshd gate is in
+  `sshd_config`. If ESXi has rebuilt that file, the profile hook asks a listed key
+  for a code too. The one-shot form works either way. An unlisted key is refused with
   `MFA: a key login without a terminal needs a key listed in EXEMPT_KEYS.`
 - **That disarms it only until the next boot.** The boot hook re-applies the PAM
   line and both layer 2 stanzas. For a durable disarm, also remove the hook and

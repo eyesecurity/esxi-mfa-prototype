@@ -111,9 +111,20 @@ normally arrives with `ESXI_MFA_PASSED` and never reaches this check. It reaches
 when layer 1 is disarmed or in `optional` mode, and refusing it there would turn the
 documented disarm into a lockout of password `scp`.
 
+A listed key is let through **with a terminal too**: a shell or `ssh -t` opens with
+no code, logged as `sshd gate: tty ALLOW exempt`. It first was not, which made an
+operator's break-glass key behave differently depending on `-t` and gave nothing in
+return: a key that runs `ssh host 'cmd'` without a code can run `ssh host sh`, or
+any other command, the same way. The check is the same function for both cases. An
+unlisted key, a password login with layer 1 disarmed, and a session with no auth
+info still go to the code prompt. While the gate is missing from `sshd_config`, a
+listed key with a terminal is asked for a code by the profile hook: there is no
+`exposeauthinfo` then, so nothing can tell which key was used.
+
 Measured on 8.0U3: unlisted key refused on `ssh host 'cmd'`, `ssh -T`, `scp` and
 `sftp` (modern `scp` runs over the sftp subsystem, and is logged as `sftp-server`);
-listed key allowed on all four; either key still asked for a code with a terminal; a
+listed key allowed on all four; either key still asked for a code with a terminal
+(before the change above); a
 0.1.x stanza upgraded in place by `install.sh --sshd`. The first build used `tr`,
 which ESXi's busybox does not have, and so matched no listed key at all — the
 off-host test now offers only the applets ESXi ships.
@@ -529,8 +540,8 @@ sshd gate lets that account's key logins without a terminal through as well. Exe
 account is granting a permanent, complete bypass; that is what a break-glass account
 is for, and why it should be the only one.
 
-Keys are exempted separately, by fingerprint in `EXEMPT_KEYS`, and only for
-sessions without a terminal: a listed key with a terminal is still asked for a code.
+Keys are exempted separately, by fingerprint in `EXEMPT_KEYS`, with or without a
+terminal. Layer 1 never sees a key login, so the list is only read by the sshd gate.
 See [Key logins without a terminal](#key-logins-without-a-terminal).
 
 Exempting the **console** was also considered and rejected. PAM cannot distinguish a
@@ -591,7 +602,8 @@ Measured on the test host with the module wired `requisite`
 | password SSH, wrong code | 3 retries, then denied |
 | pubkey interactive, correct code | layer 2 prompts, session opens |
 | pubkey interactive, wrong code | session closed |
-| pubkey `ssh host 'cmd'`, `ssh -T`, `scp`, `sftp` | refused, and logged, unless the key is in `EXEMPT_KEYS`; with it listed all four work, and `ssh -t` still asks for a code |
+| pubkey `ssh host 'cmd'`, `ssh -T`, `scp`, `sftp` | refused, and logged, unless the key is in `EXEMPT_KEYS`; with it listed all four work |
+| pubkey interactive and `ssh -t`, key in `EXEMPT_KEYS` | no prompt, session opens, logged as `tty ALLOW exempt`; an unlisted key is still prompted |
 
 Additionally verified by hand:
 
@@ -795,8 +807,8 @@ domain-joined, and the safety gate should cover more than `root`.
 
 ## Known gaps, stated plainly
 
-- A key in `EXEMPT_KEYS` runs `ssh host 'cmd'`, `scp` and `sftp` with no code, by
-  design. Unlisted keys are refused only while the sshd gate is in `sshd_config`:
+- A key in `EXEMPT_KEYS` runs `ssh host 'cmd'`, `scp` and `sftp`, and opens a
+  shell, with no code, by design. Unlisted keys are refused only while the sshd gate is in `sshd_config`:
   under secure boot, or after ESXi rebuilds the file and before the gate is
   re-added, a **planted key** has the old bypass back.
 - Secrets live on the host: root can read seeds and forge codes. MFA defends against
