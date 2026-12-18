@@ -50,7 +50,7 @@ trap is set. The config store owns `sshd_config` and has no key for
 
 ## Seeds are sealed at rest
 
-The store sits on a VMFS datastore, which is readable without a host shell — the
+The store used to sit on a VMFS datastore, which is readable without a host shell — the
 Host Client datastore browser and `/folder?dsName=…` are served by hostd **as root**,
 a clustered LUN is visible to every member host, and the storage underneath is not
 encrypted. A plaintext seed taken that way is a permanent MFA bypass, so seeds are
@@ -70,6 +70,17 @@ that does not hold it — a forged enrolment, a plaintext seed swapped in for a 
 one, an injected bypass hash — is refused rather than believed. Sealing alone only
 closed the *read* path; hostd serves datastore files as root in both directions. The
 config lives beside the key for the same reason, since `EXEMPT_USERS` is policy.
+
+**A malformed store is refused, and the store is now on OSDATA.** A `store.json` that
+is present but is not a store (empty, not JSON, `{}`, a directory) is `rc 4`, so
+logins are denied without a prompt. It used to be `rc 3` and fail open: a `{}`
+uploaded through the Host Client was a full bypass with a stolen password
+([issue #10](https://github.com/eyesecurity/esxi-mfa-prototype/issues/10)). The store
+itself now sits beside the key on OSDATA, which hostd does not publish; `install.sh`
+runs `esximfa relocate` at install and at each boot to move an old datastore copy
+and delete it. A host with no OSDATA keeps the store on the datastore (`/bootbank` is
+often USB/SD, and an ESXi upgrade can lose a file there), and `install.sh` and `esximfa status` warn
+about it: there, datastore write access is a denial of service, not a bypass.
 
 **Back that key up off-host, and the config with it.** It is the one piece of state a
 datastore backup will not return, and losing it means re-enrolling everyone —
@@ -95,7 +106,7 @@ for what sealing does and does not buy.
 esxi/pam_esximfa.c      layer 1 (C, VIB-delivered — execInstalledOnly requires it)
 esxi/mfa-gate.sh        layer 2 on SSH (sshd ForceCommand)
 esxi/mfa-profile.sh     layer 2 in login shells (console; SSH fallback)
-esxi/esximfa            TOTP enrol/verify/status/config-check/reseal/migrate, seed
+esxi/esximfa            TOTP enrol/verify/status/config-check/reseal/migrate/relocate, seed
                         sealing, store authentication, QR encoder
 esxi/qrcode_mini.py     pure-Python QR (ESXi has no qrcode module)
 esxi/install.sh         wiring, with a safety gate; --boot re-applies at boot
@@ -103,7 +114,7 @@ esxi/uninstall.sh       removes enforcement; --purge also deletes the store, the
                         and the config
 build-vib.sh            compile + package (runs on a Linux build machine)
 mkvib.py                VIB/offline-bundle packager — stdlib-only, no vibauthor
-tests/                  seed sealing, store authentication, layer-2 exemption
+tests/                  seed sealing, store authentication and location, layer-2 exemption
                         and interrupts, QR decode, host login matrix
 ```
 

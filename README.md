@@ -43,7 +43,7 @@ per thing.
 | Code | A TOTP code or a bypass code. |
 | Bypass code | One of 10 single-use codes that you get at enrolment. It works when the app or the key is not available. |
 | Seed | The secret that makes TOTP codes for one account. |
-| Store | The file that holds all enrolments: sealed seeds and bypass codes. It is on a datastore. |
+| Store | The file that holds all enrolments: sealed seeds and bypass codes. It is on OSDATA, next to the key. If the host has no OSDATA, it is on a datastore. |
 | Key | The secret that seals the seeds and authenticates the store. It is not on a datastore. |
 | Layer 1 | The PAM module `pam_esximfa.so`. It asks for a code during password logins. |
 | Layer 2 | The shell scripts `mfa-gate.sh` and `mfa-profile.sh`. They ask for a code when a session has no layer 1 mark. |
@@ -131,6 +131,28 @@ refusal is the one exception to the rule that MFA fails open on its own faults. 
 [design doc](docs/esxi-mfa-design.md#sealing-protected-the-read-path-and-left-the-write-path-open)
 gives the reasons, and the denial of service it trades for.
 
+**A malformed store is refused.** If `store.json` is present but is not a store, the
+host refuses the login. For example: the file is empty, it is not JSON, it is `{}`, or
+it is a directory. The PAM module does not ask for a code. Before this change, such a
+file made MFA fail open. An attacker with a stolen password could upload `{}` through
+the Host Client and then log in over SSH with no code
+([issue #10](https://github.com/eyesecurity/esxi-mfa-prototype/issues/10)). A store
+that is absent is different: no account is enrolled, and the host refuses each account
+as not enrolled.
+
+**The store is on OSDATA.** hostd does not publish OSDATA. So the Host Client browser
+and `/folder?dsName=…` cannot read or write the store. `install.sh` moves a store from
+an earlier version off the datastore, and deletes the datastore copy. It does this at
+installation and at each boot (`esximfa relocate`). It does not move a store that is
+malformed or has an incorrect tag. Until the move, the host reads the old store, so a
+VIB upgrade does not lock out enrolled accounts.
+
+If the host has no OSDATA (a small USB or SD boot device), the store stays on the
+datastore. `/bootbank` is not a safe location for it: the host writes the store at
+many logins, and an ESXi upgrade can lose a file on `/bootbank`. `install.sh` and
+`esximfa status` show a warning on these hosts. There, write access to the datastore
+can stop logins, but it cannot bypass MFA.
+
 **The config lives beside the key.** `EXEMPT_USERS` is policy. Policy on a datastore is
 policy an attacker can edit. Both layers read that one list. So one edit exempts an
 account from both layers.
@@ -185,6 +207,9 @@ Later checks on the same host:
 | --- | --- |
 | A VIB built by the bundled `mkvib.py` installs on ESXi | `Operation finished successfully`. When only the scripts change, it upgrades in place with no reboot. |
 | The store resists a writer who does not hold the key | All refused with `rc 4`: a forged enrolment, a swapped-in plaintext seed, an injected bypass code, an un-spent bypass code, a rewound replay counter. |
+| A malformed store is refused (issue #10) | Measured on 8.0U3 build-24677879. Before the fix: a `{}` uploaded with `PUT /folder/…?dsName=datastore1` (HTTP 200) let a password SSH login with code `000000` reach a shell (`pam_esximfa: helper unusable, FAILING OPEN`). After the fix: `{}` or a directory in place of the store gives `rc 4`, and SSH is denied with no code prompt (`pam_esximfa: DENY store not authenticated`). |
+| hostd cannot reach a store on OSDATA | `PUT /folder/esxi-mfa/store.json?dsName=OSDATA-…` returns HTTP 404, and the store does not change. A `{}` uploaded to the old datastore path (HTTP 201) has no effect: login still asks for a code. `install.sh --boot`, which runs at each boot, deletes that file. |
+| An upgrade moves the store with no lockout | After the 0.1.1 VIB is installed, and before `install.sh` runs, `probe root` is still `rc 0`. `install.sh` moves the store to OSDATA. The host login matrix then passes 5 of 5. |
 | A lost key fails **open**, not closed | `rc 3`. Bypass codes still work. A lost key must not lock out a host. |
 | One config edit exempts an account from both layers | The exempt account reaches a shell with no prompt. `root` on the same host is still challenged. When you remove the exemption, layer 1 denies the account. |
 
@@ -193,7 +218,8 @@ Off-host test suites run anywhere:
 | Suite | Tests |
 | --- | --- |
 | `test_seed_crypto.py` | 47 |
-| `test_store_integrity.py` | 54 |
+| `test_store_integrity.py` | 75 |
+| `test_store_location.py` | 28 |
 | `test_layer2_exempt.py` | 24 |
 | `test_layer2_notty_keys.py` | 25 |
 | `test_layer2_interrupt.py` | 14 |
@@ -227,11 +253,13 @@ We state these plainly. The failure modes matter more than the feature.
 - **Secrets live on the host.** Root can read the seed store and the key. Root can
   forge codes. This defends against stolen credentials. It does not defend against a
   host that is already rooted.
-- **Write access to the datastore is a denial of service.** The store cannot be
-  forged. It can be corrupted. A corrupted store refuses SSH and console logins until
-  an operator intervenes. This is on purpose. The alternative is to believe a forged
+- **On a host with no OSDATA, write access to the datastore is a denial of service.**
+  The store stays on the datastore there. It cannot be forged, but it can be
+  corrupted. A corrupted or malformed store refuses SSH and console logins until an
+  operator intervenes. This is on purpose. The alternative is to believe a forged
   store. Recovery never goes through the store. Use the break-glass account, use
-  public-key `ssh host 'cmd'`, or delete the PAM line.
+  public-key `ssh host 'cmd'`, or delete the PAM line. On a host with OSDATA, the
+  Host Client cannot reach the store, so this attack does not apply.
 - **An attacker who deletes the key and writes the store gets a fail-open.** "No key"
   must mean "cannot verify", not "invalid". If it meant "invalid", a lost key would
   lock out the host. The attacker needs reach beyond the datastore. That is why the key
@@ -257,15 +285,16 @@ We state these plainly. The failure modes matter more than the feature.
 mfa/esxi/pam_esximfa.c     layer 1: the PAM module (C; delivered by VIB)
 mfa/esxi/mfa-gate.sh       layer 2: sshd ForceCommand, asks before the shell starts
 mfa/esxi/mfa-profile.sh    layer 2: the login-shell prompt (console; SSH fallback)
-mfa/esxi/esximfa           enrol / verify / status / config-check / reseal / migrate,
-                           seed sealing, store authentication, QR
+mfa/esxi/esximfa           enrol / verify / status / config-check / reseal / migrate /
+                           relocate, seed sealing, store authentication, QR
 mfa/esxi/qrcode_mini.py    pure-Python QR encoder (ESXi has no qrcode module)
 mfa/esxi/install.sh        wiring, with the safety gate; --boot re-applies at boot
 mfa/esxi/uninstall.sh      removes enforcement; --purge also deletes the store, the
                            key and the config
 mfa/build-vib.sh           compiles the module and packages the VIB
 mfa/mkvib.py               VIB and offline-bundle packager (see below)
-mfa/tests/                 seed sealing, store authentication, layer-2 exemption,
+mfa/tests/                 seed sealing, store authentication, store location,
+                           layer-2 exemption,
                            interrupts and gate repair, sshd wiring, QR decode,
                            host login-path matrix
 docs/                      design reasons and the operational runbook
