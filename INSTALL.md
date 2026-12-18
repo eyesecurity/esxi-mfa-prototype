@@ -295,7 +295,8 @@ The installer does these steps, in this sequence:
    installer cannot lock you out.*
 6. It connects the layers:
    - layer 1 into `/etc/pam.d/system-auth-tally`,
-   - layer 2 into `/etc/ssh/sshd_config` (as a `ForceCommand`) and into
+   - layer 2 into `/etc/ssh/sshd_config` (as a `ForceCommand`, with
+     `DisableForwarding yes`, see below) and into
      `/etc/profile.local`,
    - a re-apply hook into `/etc/rc.local.d/local.sh`.
 7. It runs `/sbin/auto-backup.sh`. `/etc` is a ramdisk, so without this backup none of
@@ -489,6 +490,14 @@ for a code. So the host refuses it, unless the key's fingerprint is in
 `EXEMPT_KEYS`. Add the key that you checked in [Step 0](#step-0-before-you-start).
 The disarm procedure in the runbook uses exactly this channel. The installer summary
 showed each authorized key with its fingerprint.
+
+`EXEMPT_KEYS` does not allow SSH tunnels. `ssh -N -L`, `-D` and `-R` open no
+session, so the gate never runs for them. Thus the gate's lines in `sshd_config`
+include `DisableForwarding yes`, which refuses all forwarding for every key. This
+also refuses agent forwarding (`ssh -A`) and X11 forwarding. ESXi refuses TCP
+forwarding by default (`allowtcpforwarding no`). If you set it to `yes` with
+`esxcli`, `DisableForwarding` still refuses it. If automation needs a tunnel to the
+host, use a different route.
 
 ```sh
 vi $(/opt/esximfa/bin/esximfa confpath)

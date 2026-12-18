@@ -168,6 +168,7 @@ account from both layers.
 | Physical console and DCUI | **Yes.** Layer 1. |
 | Public-key SSH with a terminal: a shell, or `ssh -t host 'cmd'` | **Yes.** Layer 2. A key in `EXEMPT_KEYS` is not asked. |
 | Public-key `ssh host 'cmd'` without a terminal, `scp`, `sftp` | **Refused.** The host cannot ask for a code. Only a key in `EXEMPT_KEYS` or an account in `EXEMPT_USERS` can do this. The host logs each of these sessions. |
+| SSH tunnels without a session: `ssh -N -L`, `-D`, `-R` | **Refused, for every key.** ESXi turns off TCP forwarding by default. The sshd gate also writes `DisableForwarding yes`, which stays in force if an operator turns forwarding on. This also turns off agent and X11 forwarding. |
 | Web UI and vSphere API | **No.** There is no prompt channel, and hostd cannot load the module. |
 
 If an account is not enrolled, SSH and the console refuse it. The Web UI admits it. This
@@ -216,6 +217,7 @@ Later checks on the same host:
 | An upgrade moves the store with no lockout | After the 0.1.1 VIB is installed, and before `install.sh` runs, `probe root` is still `rc 0`. `install.sh` moves the store to OSDATA. The host login matrix then passes 5 of 5. |
 | A lost key fails **open**, not closed | `rc 3`. Bypass codes still work. A lost key must not lock out a host. |
 | One config edit exempts an account from both layers | The exempt account reaches a shell with no prompt. `root` on the same host is still challenged. When you remove the exemption, layer 1 denies the account. |
+| `ssh -N` cannot tunnel past the sshd gate (issue #11) | With ESXi defaults (`allowtcpforwarding no`), `ssh -N -L` to `127.0.0.1:443` is refused for each key. With `allowtcpforwarding yes` set through `esxcli` and the earlier gate, a key that the gate refuses for `ssh host 'cmd'` reached hostd through the tunnel (HTTP 200) with no code. With the new gate (`DisableForwarding yes`), `-L`, `-D` and `-R` are refused for each key (`refused local port forward`), and the login matrix passes 8 of 8. |
 
 Off-host test suites run anywhere:
 
@@ -227,7 +229,7 @@ Off-host test suites run anywhere:
 | `test_layer2_exempt.py` | 24 |
 | `test_layer2_notty_keys.py` | 25 |
 | `test_layer2_interrupt.py` | 14 |
-| `test_layer2_gate_repair.py` | 12 |
+| `test_layer2_gate_repair.py` | 14 |
 | `test_install_sshd.py` | 12 |
 | `mkvib.py selftest` | round trip and reproducibility |
 
@@ -279,6 +281,8 @@ We state these plainly. The failure modes matter more than the feature.
   A login shell adds the gate again after login and after each `esxcli` command. If
   it cannot, it shows a warning. A change from outside a shell (Host Client,
   vCenter) stays until one of these events, the next boot, or `install.sh --sshd`.
+  If that same `esxcli` command turned on `allowtcpforwarding`, then in this period a
+  key that the gate refuses can open an SSH tunnel (`ssh -N -L`) with no code.
 - **Under secure boot, layer 2 does not run.** ESXi skips `/etc/profile.local`. The
   boot-time re-apply also does not happen. So MFA silently stops after a reboot.
 - **The installer safety gate only proves that `root` can verify a code.** Then it

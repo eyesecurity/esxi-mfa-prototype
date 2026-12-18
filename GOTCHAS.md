@@ -272,6 +272,15 @@ depends on them.
 master connection are silent — no PAM, no prompts. Easy to mistake for a broken
 control while testing.
 
+**ForceCommand does not run for `ssh -N`.** It applies to session channels only. A
+tunnel (`-L`, `-D`, `-R`) authenticates and opens forwarding channels with no session,
+so a ForceCommand gate never sees it, and a key login never enters PAM either. ESXi
+ships `allowtcpforwarding no`, but that is a config store key that `esxcli` can turn
+on. If you need forwarding off regardless, write `DisableForwarding yes`: sshd keeps
+the *first* value it reads for each keyword, the config store writes its lines first,
+and `DisableForwarding` overrides every forwarding option wherever it appears, while a
+later `AllowTcpForwarding no` would be ignored. Measured on 8.0U3, issue #11.
+
 **ESXi's sshd runs in FIPS mode**, which **silently rejects Ed25519 keys**. Use ECDSA
 or RSA for host keys and client keys. ESXi also offers `keyboard-interactive`, not
 `password`, so tools that assume `PasswordAuthentication` behave oddly.

@@ -142,6 +142,52 @@ until the next interactive login re-added the gate. A listed key is a complete
 bypass, by design. And a key restricted with `command=` in `authorized_keys` is
 overridden by the ForceCommand already: the gate runs the client's command instead.
 
+### Tunnels open no session, so the gate never sees them
+
+ForceCommand applies to session channels: shells, commands and subsystems. `ssh -N`
+asks for none. It authenticates, then opens only `direct-tcpip` (`-L`, `-D`) or
+`tcpip-forward` (`-R`) channels, so neither the gate nor `profile.local` runs, and a
+key login never touches PAM. A key the gate refuses for `ssh host 'cmd'` could still
+reach hostd on `127.0.0.1:443`, or pivot into the management and storage networks
+from the host's own address
+([issue #11](https://github.com/eyesecurity/esxi-mfa-prototype/issues/11)). The
+report measured it against stock OpenSSH 9.6p1, where forwarding is on by default.
+
+On ESXi it is off by default. Measured on 8.0U3 (OpenSSH 9.8p1): `sshd -T` shows
+`allowtcpforwarding no`, `allowstreamlocalforwarding no`, `permittunnel no`, all of
+them config store keys, and `ssh -N -L` to `127.0.0.1:443` was refused
+(`refused local port forward`) for a listed and an unlisted key. But
+`esxcli system ssh server config set -k allowtcpforwarding -v yes` turns it on.
+Measured with that set and the gate re-added: the unlisted key was still refused on
+`ssh host 'cmd'`, and its `ssh -N -L` tunnel returned HTTP 200 from hostd, no code
+asked.
+
+The fix is `disableforwarding yes` in the gate's stanza, not
+`allowtcpforwarding no`. sshd keeps the first value it reads for a keyword, and the
+config store writes `allowtcpforwarding yes` near the top of the file (line 8 on the
+lab host, the stanza at line 40), so a later `allowtcpforwarding no` would be
+ignored. `DisableForwarding` is a separate keyword that overrides every forwarding
+option wherever it appears. Measured with the config store still at
+`allowtcpforwarding yes`: `sshd -T` reports `disableforwarding yes`, `-L`, `-D` and
+`-R` are refused for both keys, and the login matrix (which now includes the tunnel)
+passes.
+
+Choices made, and their cost:
+
+- **No per-key exception.** `EXEMPT_KEYS` does not re-enable tunnels. sshd cannot
+  match on a key fingerprint, and `DisableForwarding` overrides any `Match` block or
+  `authorized_keys` option. A tunnel into the host's networks is a different grant
+  from a command channel, and no automation in scope needs it.
+- **Agent and X11 forwarding go too.** `ssh -A` into ESXi stops working. X11 was
+  already off.
+- **Old stanzas are replaced.** `install.sh` (and `--boot`, `--sshd`) rewrite a stanza
+  that lacks the line, and `mfa-profile.sh` treats such a stanza as missing, so a login
+  shell repairs it.
+- **The window after `esxcli` remains.** The command that enables forwarding also
+  rewrites `sshd_config` without the stanza. Until the gate is back (next interactive
+  login, next boot, or `install.sh --sshd`), tunnels are open again along with the
+  `ssh host 'cmd'` gap above.
+
 ### The gating flag must come from `pam_putenv`, not `pam_env`
 
 This is the single most dangerous detail in the design, and it is easy to get wrong.
