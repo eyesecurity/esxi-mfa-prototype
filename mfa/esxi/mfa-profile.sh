@@ -32,12 +32,18 @@
 case $- in
 *i*)
 	if [ -x /opt/esximfa/bin/mfa-gate.sh ]; then
+		# Current = the stanza is there AND carries `disableforwarding yes`. A stanza
+		# from before that line still lets `ssh -N` tunnel past the gate (issue #11).
+		_esximfa_gate_current() {
+			sed -n '/esxi-mfa begin/,/esxi-mfa end/p' /etc/ssh/sshd_config 2>/dev/null \
+				| grep -q '^disableforwarding yes'
+		}
 		_esximfa_gate_check() {
-			grep -q "esxi-mfa begin" /etc/ssh/sshd_config 2>/dev/null && return 0
+			_esximfa_gate_current && return 0
 			# --sshd, not --boot: re-adds the gate and touches nothing else.
 			/opt/esximfa/bin/install.sh --sshd >/dev/null 2>&1
-			if grep -q "esxi-mfa begin" /etc/ssh/sshd_config 2>/dev/null; then
-				echo "NOTE: ESXi rebuilt /etc/ssh/sshd_config; the MFA gate was re-added." >&2
+			if _esximfa_gate_current; then
+				echo "NOTE: /etc/ssh/sshd_config lacked the current MFA gate (ESXi rebuilds that file); the MFA gate was re-added." >&2
 				return 0
 			fi
 			echo "WARNING: the MFA gate is missing from /etc/ssh/sshd_config, and could not be" >&2

@@ -25,6 +25,10 @@ BUSYBOX = shutil.which("busybox")
 BEGIN = "# --- esxi-mfa begin (managed, do not edit) ---"
 END = "# --- esxi-mfa end ---"
 OLD_STANZA = BEGIN + "\nforcecommand [ -x /x ] && exec /x\n" + END + "\n"
+# The stanza before forwarding was disabled (issue #11): it has the gate, but
+# `ssh -N -L/-D/-R` opens no session channel, so the ForceCommand never runs.
+PRE_FWD_STANZA = (BEGIN + "\nexposeauthinfo yes\nforcecommand [ -x /x ] && exec /x\n"
+                  + END + "\n")
 BASE = "usepam yes\nsubsystem sftp /bin/sftp-server\n"
 MATCH = "Match User nobody\n  PasswordAuthentication no\n"
 
@@ -98,6 +102,8 @@ def main():
     st = stanza(new) or ""
     check("added: exposeauthinfo yes and the ForceCommand",
           "\nexposeauthinfo yes\n" in st and "\nforcecommand " in st, new)
+    check("added: disableforwarding yes (issue #11)",
+          "\ndisableforwarding yes\n" in st, new)
     check("added before the first Match block",
           new.index(BEGIN) < new.index("Match User"), new)
     check("everything else kept", new.replace(st + "\n", "") == BASE + MATCH, new)
@@ -115,6 +121,28 @@ def main():
           new.count(BEGIN) == 1 and new.count(END) == 1, new)
     check("pre-exposeauthinfo stanza: the rest kept",
           new.replace(st + "\n", "") == BASE + MATCH, new)
+
+    new, out = run(BASE + PRE_FWD_STANZA + MATCH)
+    st = stanza(new) or ""
+    check("stanza without disableforwarding: replaced",
+          "disableforwarding yes" in st and "/x" not in st, new)
+    check("stanza without disableforwarding: exactly one stanza left",
+          new.count(BEGIN) == 1 and new.count(END) == 1, new)
+    check("stanza without disableforwarding: the rest kept",
+          new.replace(st + "\n", "") == BASE + MATCH, new)
+
+    # The config store writes `allowtcpforwarding yes` when an operator enables it
+    # with esxcli, and it is first in the file. DisableForwarding overrides it
+    # regardless of order, which is why it is used rather than AllowTcpForwarding.
+    cfg = "allowtcpforwarding yes\n" + BASE
+    new, out = run(cfg)
+    check("allowtcpforwarding yes earlier: still added, with a warning",
+          "disableforwarding yes" in (stanza(new) or "")
+          and "AllowTcpForwarding" in out, out)
+
+    new, out = run(BASE + "disableforwarding no\n")
+    check("an earlier DisableForwarding: still added, with a warning",
+          stanza(new) is not None and "already sets DisableForwarding" in out, out)
 
     cfg = BASE + "forcecommand /usr/local/other\n"
     new, out = run(cfg)

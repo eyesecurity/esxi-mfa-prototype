@@ -45,11 +45,15 @@ import json
 import os
 import pty
 import select
+import socket
+import ssl
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 
 def _env(name, default=None):
     """No baked-in host, key or password: this harness authenticates for real."""
@@ -277,6 +281,61 @@ if OTHER_KEY:
           lambda: "000000", False, timeout=30)
 else:
     print("  (ESXI_OTHER_KEY not set: the refusal of an unlisted key is not tested)")
+
+print()
+print("=== ssh -N: no session channel, so no ForceCommand (issue #11) ===")
+
+
+def tunnel(label, key, expect_open):
+    """`ssh -N -L` to hostd on the host's 127.0.0.1:443, then HTTPS through it.
+
+    ForceCommand runs only for session channels, and -N opens none, so the gate
+    never sees this login. Only DisableForwarding stands in the way.
+    """
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    proc = subprocess.Popen(
+        ["ssh", "-N", "-i", key, "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+         "-L", "127.0.0.1:%d:127.0.0.1:443" % port] + SSH_BASE + ["root@" + ESXI],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    opened, detail = False, ""
+    try:
+        deadline = time.time() + 15
+        while time.time() < deadline and proc.poll() is None:
+            try:
+                ctx = ssl._create_unverified_context()
+                with urllib.request.urlopen("https://127.0.0.1:%d/" % port,
+                                            context=ctx, timeout=5) as r:
+                    opened, detail = True, "HTTP %d" % r.status
+                break
+            except urllib.error.HTTPError as exc:
+                opened, detail = True, "HTTP %d" % exc.code
+                break
+            except (OSError, ssl.SSLError) as exc:
+                detail = str(exc)[:60]
+                time.sleep(1)
+    finally:
+        proc.terminate()
+        try:
+            err = proc.communicate(timeout=5)[1].decode(errors="replace")
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            err = ""
+    if "prohibited" in err:
+        detail = "channel refused: administratively prohibited"
+    ok = opened == expect_open
+    results.append(ok)
+    print("  %-44s tunnel=%-5s %s   (%s)"
+          % (label, opened, "PASS" if ok else "FAIL", detail))
+
+
+tunnel("ssh -N -L, key in EXEMPT_KEYS -> refused", KEY, False)
+if OTHER_KEY:
+    tunnel("ssh -N -L, key not listed -> refused", OTHER_KEY, False)
+else:
+    print("  (ESXI_OTHER_KEY not set: the tunnel with an unlisted key is not tested)")
 
 print()
 print("passed %d/%d" % (sum(results), len(results)))

@@ -397,7 +397,18 @@ patch_profile() {
 #
 # `exposeauthinfo yes` hands the gate the key a session logged in with, which is
 # how it tells an EXEMPT_KEYS key from any other on sessions without a terminal.
-# A stanza written by an older version lacks it, and is replaced.
+#
+# `disableforwarding yes` closes the path around the gate (issue #11). ForceCommand
+# runs only for session channels, and `ssh -N -L/-D/-R` opens none: a key that the
+# gate refuses for `ssh host 'cmd'` could otherwise open a TCP tunnel or a SOCKS
+# proxy with no code — to hostd on 127.0.0.1:443, or onward into the management
+# and storage networks. ESXi ships `allowtcpforwarding no`, but that is a config
+# store key an admin can turn on with esxcli, and the config store writes it above
+# this stanza, where it would win over an `allowtcpforwarding no` of ours (sshd is
+# first-wins). DisableForwarding overrides every forwarding option wherever it
+# appears, so it holds either way. It also turns off agent and X11 forwarding.
+#
+# A stanza written by an older version lacks either line, and is replaced.
 patch_sshd() {
 	if [ ! -f "$SSHD_CONFIG" ] || [ ! -x "$SSHD" ]; then
 		log "WARNING: $SSHD_CONFIG or $SSHD missing — sshd gate not wired;"
@@ -405,7 +416,9 @@ patch_sshd() {
 		return 0
 	fi
 	if sed -n '/esxi-mfa begin/,/esxi-mfa end/p' "$SSHD_CONFIG" 2>/dev/null \
-	   | grep -q '^exposeauthinfo yes'; then
+	   | grep -q '^exposeauthinfo yes' &&
+	   sed -n '/esxi-mfa begin/,/esxi-mfa end/p' "$SSHD_CONFIG" 2>/dev/null \
+	   | grep -q '^disableforwarding yes'; then
 		[ "$BOOT" = "1" ] || log "sshd: gate already present"
 		return 0
 	fi
@@ -426,6 +439,15 @@ patch_sshd() {
 		log "WARNING: $SSHD_CONFIG already sets ExposeAuthInfo; if it is 'no', EXEMPT_KEYS"
 		log "         cannot match and key logins without a terminal are all refused"
 	fi
+	# First-wins again: an earlier `disableforwarding no` would reopen the tunnels.
+	if grep -qi '^[[:space:]]*disableforwarding' "$base"; then
+		log "WARNING: $SSHD_CONFIG already sets DisableForwarding; if it is 'no', keys the"
+		log "         gate refuses can still open tunnels with ssh -N (no code asked)"
+	fi
+	if grep -qi '^[[:space:]]*allowtcpforwarding[[:space:]][[:space:]]*yes' "$base"; then
+		log "sshd: AllowTcpForwarding is on in the config store; the MFA gate's"
+		log "      DisableForwarding overrides it, so SSH tunnels stay refused"
+	fi
 	tmp=/tmp/.mfa.sshd.$$
 	# Before the first Match block, if any: appended after one, the line would
 	# apply only to that block's matches.
@@ -433,6 +455,7 @@ patch_sshd() {
 	  function gate() {
 	     print b
 	     print "exposeauthinfo yes"
+	     print "disableforwarding yes"
 	     print "forcecommand [ -x " g " ] && exec " g "; [ -n \"$SSH_ORIGINAL_COMMAND\" ] && exec \"$SHELL\" -c \"$SSH_ORIGINAL_COMMAND\"; exec \"$SHELL\" -l"
 	     print e
 	     done = 1

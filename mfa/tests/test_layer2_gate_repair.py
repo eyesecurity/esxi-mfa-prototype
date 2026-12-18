@@ -28,7 +28,11 @@ PROFILE = os.path.join(HERE, "..", "esxi", "mfa-profile.sh")
 BUSYBOX = shutil.which("busybox")
 WARNING = "MFA gate is missing"
 READDED = "the MFA gate was re-added"
-GATE = "# --- esxi-mfa begin (managed, do not edit) ---\nforcecommand ...\n# --- esxi-mfa end ---\n"
+GATE = ("# --- esxi-mfa begin (managed, do not edit) ---\nexposeauthinfo yes\n"
+        "disableforwarding yes\nforcecommand ...\n# --- esxi-mfa end ---\n")
+# A stanza from before forwarding was disabled (issue #11): present, but stale.
+OLD_GATE = ("# --- esxi-mfa begin (managed, do not edit) ---\nexposeauthinfo yes\n"
+            "forcecommand ...\n# --- esxi-mfa end ---\n")
 
 results = []
 
@@ -40,6 +44,8 @@ def check(name, ok, detail=""):
 
 
 def login(gate_present, typed, env_extra=None, readd_works=True):
+    """gate_present: False, True (current stanza) or "old" (stanza without
+    disableforwarding)."""
     """Returns (output before the first answer, whole output, install.sh calls)."""
     d = tempfile.mkdtemp(prefix="esximfa-gatewarn-")
     try:
@@ -71,7 +77,9 @@ def login(gate_present, typed, env_extra=None, readd_works=True):
             fh.write("EXEMPT_USERS=vpxuser,dcui\n")
         with open(sshd_config, "w") as fh:
             fh.write("usepam yes\n")
-            if gate_present:
+            if gate_present == "old":
+                fh.write(OLD_GATE)
+            elif gate_present:
                 fh.write(GATE)
 
         script = open(PROFILE).read()
@@ -170,6 +178,15 @@ check("re-added on a gated or password login too",
 _, text, calls = login(False, [GOOD], readd_works=False)
 check("a warning when the re-add fails", WARNING in text, text[-200:])
 check("...that says where to look", "install.sh --sshd" in text, text[-200:])
+
+# =====================================================================
+print("\n=== gate present but without disableforwarding (issue #11) ===")
+
+_, text, calls = login("old", [GOOD])
+check("an outdated stanza is replaced after login",
+      READDED in text and calls == ["--sshd"], (calls, text[-200:]))
+_, text, calls = login("old", [GOOD], readd_works=False)
+check("...or a warning if that fails", WARNING in text, text[-200:])
 
 # =====================================================================
 print("\n=== esxcli wrapper ===")
