@@ -168,9 +168,12 @@ write_conf() {
 
 	# One-time migration for hosts installed before the config moved off the
 	# datastore. The datastore copy is removed rather than left behind: leaving it
-	# would leave a writable file that looks authoritative.
-	store_dir=$("$HELPER" status 2>/dev/null | sed -n 's|^store: \(.*\)/store.json$|\1|p')
-	if [ -n "$store_dir" ] && [ -f "$store_dir/esximfa.conf" ]; then
+	# would leave a writable file that looks authoritative. The old copy sat beside
+	# the store on the datastore: the old store directory on a host with OSDATA,
+	# the current one on a host without.
+	store_dir=$(dirname "$("$HELPER" storepath --legacy 2>/dev/null || "$HELPER" storepath 2>/dev/null)")
+	if [ "$store_dir" != "." ] && [ "$store_dir/esximfa.conf" != "$canon" ] &&
+	   [ -f "$store_dir/esximfa.conf" ]; then
 		if [ ! -f "$canon" ]; then
 			mkdir -p "$canon_dir" && chmod 0700 "$canon_dir"
 			if cp -f "$store_dir/esximfa.conf" "$canon"; then
@@ -239,6 +242,37 @@ check_conf() {
 		echo
 	fi
 	return 0
+}
+
+# --- store location ----------------------------------------------------------
+
+# The store moved from the datastore to OSDATA, beside the key: hostd serves
+# datastore files to the Host Client browser and /folder?dsName=... as root, so a
+# stolen password was enough to replace it. `relocate` moves an old datastore
+# store and deletes the copy. It does nothing on a host with no OSDATA, where the
+# store stays on the datastore — /bootbank is the wrong place for a file written
+# on many logins, and an ESXi upgrade can lose it. Runs at install and at boot.
+relocate_store() {
+	out=$("$HELPER" relocate 2>&1)
+	rc=$?
+	[ -n "$out" ] && log "$out"
+	if [ $rc -ne 0 ]; then
+		log "WARNING: could not move the enrolment store off the datastore (rc $rc)."
+		log "         See esximfa status."
+	fi
+	return $rc
+}
+
+warn_store_location() {
+	"$HELPER" status 2>/dev/null | grep -q "on a datastore" || return 0
+	log "WARNING: this host has no OSDATA volume, so the enrolment store stays on"
+	log "         the datastore: $("$HELPER" storepath 2>/dev/null)"
+	log "         hostd serves datastore files to the Host Client browser and to"
+	log "         /folder?dsName=... as root. Anyone with a stolen password can"
+	log "         replace the store there. That cannot bypass MFA (a forged or"
+	log "         malformed store is refused), but it refuses SSH and console"
+	log "         logins until an operator restores the store or re-enrols."
+	log "         Keep a break-glass route that does not go through the store."
 }
 
 # A store that is not authenticated by the seed key means logins are being refused
@@ -479,6 +513,7 @@ fi
 if [ "$BOOT" = "1" ]; then
 	write_conf
 	check_conf
+	relocate_store
 	check_key
 	check_store_tag
 	patch_pam
@@ -493,6 +528,10 @@ check_clock
 warn_secure_boot
 write_conf
 check_conf
+# Fail the install rather than enforce while the store is in two places, or
+# while the old one is malformed or forged.
+relocate_store || die "could not move the enrolment store — see 'esximfa status'"
+warn_store_location
 
 echo
 echo "ESXi MFA installer"
@@ -551,10 +590,12 @@ echo "Installed. MFA mode: $MODE"
 echo
 echo "  Seeds are sealed at rest, and the store is authenticated with the same"
 echo "  key, so content it did not produce is refused rather than believed."
-echo "  Key: $(keyfile)"
-echo "  It is deliberately NOT on the datastore, so a datastore backup, a Host"
+echo "  Key:   $(keyfile)"
+echo "  Store: $("$HELPER" storepath 2>/dev/null)"
+echo "  The key is deliberately NOT on the datastore, so a datastore backup, a Host"
 echo "  Client download or a SAN-level read cannot reach it — and equally, they"
-echo "  cannot restore it. Copy it off-host now:"
+echo "  cannot restore it. On a host with OSDATA the store is beside it, so a"
+echo "  datastore backup does not hold the store either. Copy both off-host now:"
 echo "      $HELPER keypath | xargs cat        # store in the password manager"
 echo
 echo "  Layer 1 (PAM)     : password / keyboard-interactive SSH, console"

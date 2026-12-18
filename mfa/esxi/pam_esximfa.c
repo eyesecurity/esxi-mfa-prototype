@@ -48,8 +48,8 @@
  * console and DCUI traverse this same stack, so a broken helper or unreadable
  * store must not lock every account out of the host with no way back in.
  *
- * rc 4 is the one exception to failing open. The enrolment store lives on a VMFS
- * datastore, which hostd serves to the Host Client and to /folder?dsName=... as
+ * rc 4 is the one exception to failing open. The enrolment store lived on a VMFS
+ * datastore (and still does on a host with no OSDATA), which hostd serves to the Host Client and to /folder?dsName=... as
  * root, so it is writable by anyone who reaches that channel without a host shell
  * — and the Web UI is password-only by design. The helper therefore authenticates
  * the whole store with a subkey of the seed key, and rc 4 means the content was

@@ -75,14 +75,27 @@ fi
 
 # --- 5. secrets --------------------------------------------------------------
 # Resolve both locations before deleting anything.
-STORE_DIR=$("$HELPER" status 2>/dev/null | sed -n 's|^store: \(.*\)/store.json$|\1|p')
+# The store is on OSDATA beside the key, or on the datastore on a host with no
+# OSDATA. An old datastore copy can also remain if `relocate` never ran.
+STORE_FILE=$("$HELPER" storepath 2>/dev/null)
+OLD_STORE_FILE=$("$HELPER" storepath --legacy 2>/dev/null)
+STORE_DIR=${STORE_FILE%/store.json}
 KEY_FILE=$("$HELPER" keypath 2>/dev/null)
 CONF_FILE=$("$HELPER" confpath 2>/dev/null)
 
 rm -rf "$CONF_DIR" 2>/dev/null && log "removed $CONF_DIR"
 
 if [ "$PURGE" = "1" ]; then
-	[ -n "$STORE_DIR" ] && rm -rf "$STORE_DIR" && log "purged enrolment store $STORE_DIR"
+	# File by file, not rm -rf: on OSDATA the store directory is also the key's.
+	for f in "$STORE_FILE" "$OLD_STORE_FILE"; do
+		[ -n "$f" ] || continue
+		d=$(dirname "$f")
+		if [ -e "$f" ]; then
+			rm -rf "$f" && log "purged enrolment store $f"
+		fi
+		rm -f "$f.tmp" "$d/.lock"
+		rmdir "$d" 2>/dev/null
+	done
 	# The key is NOT under $CONF_DIR — it lives on OSDATA, so it has to be removed
 	# explicitly or --purge would leave the seed key behind after deleting the
 	# seeds it protects.
@@ -99,7 +112,7 @@ else
 	# Both are kept, and they are kept *together* on purpose: the store is sealed
 	# with that key, so discarding one would quietly turn "enrolment secrets kept"
 	# into "everyone re-enrols".
-	log "NOTE: enrolment secrets kept at ${STORE_DIR:-<datastore>/esxi-mfa}"
+	log "NOTE: enrolment secrets kept at ${STORE_DIR:-<osdata>/esxi-mfa}"
 	log "      seed key kept at ${KEY_FILE:-<osdata>/esxi-mfa/seed.key}"
 	log "      config kept at ${CONF_FILE:-<osdata>/esxi-mfa/esximfa.conf}"
 	log "      re-run with --purge to delete all three"
