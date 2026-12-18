@@ -11,8 +11,9 @@ Exit codes from `verify` are the contract with the PAM module:
     0  accepted        code was a valid TOTP or an unused bypass code
     1  rejected        wrong code
     2  not enrolled    no secret for this user
-    3  internal error  store unreadable, clock unusable, etc.
-    4  store untrusted the store is not authenticated by the seed key
+    3  internal error  I/O fault reading the store, key missing, etc.
+    4  store untrusted the store is not authenticated by the seed key, or is
+                       present but malformed (empty, not JSON, wrong shape)
 
 The distinction between 1 and 3 is what lets the module fail *closed* on a wrong
 code but *open* on its own malfunction — a broken store must not lock every
@@ -25,7 +26,7 @@ not lock every account out of a host it can no longer authenticate.
 
 rc 4 is the exception to failing open, and it exists because sealing the seeds
 protected them from being *read* off the datastore while leaving them open to being
-*written*. The store sits on a VMFS datastore, which hostd serves to the Host
+*written*. The store sat on a VMFS datastore, which hostd serves to the Host
 Client and to /folder?dsName=... as root, so anyone who reaches that channel — and
 the Web UI is deliberately password-only — could previously edit store.json to
 forge an enrolment, replace a sealed seed with a plaintext one, or inject a bypass
@@ -34,6 +35,14 @@ with a subkey of the seed key: content that the key did not produce is refused
 rather than believed. That fails CLOSED, deliberately, because failing open on a
 detected forgery would hand over exactly what the forgery was for. ON_TAMPER=allow
 reverses that trade for operators who rate lockout the greater risk.
+
+A store file that is present but malformed (empty, not JSON, the wrong shape, a
+directory) is rc 4 too. Writing `{}` needs no key, so it is the cheapest forgery of
+all; as rc 3 it was a full bypass (issue #10).
+
+The store now lives on OSDATA beside the key, which hostd does not publish, so that
+write channel no longer reaches it. A host with no OSDATA keeps it on the datastore
+(see find_store_dir), and there datastore write access stays a denial of service.
 """
 
 import base64
@@ -145,18 +154,37 @@ class TamperError(Exception):
     """
 
 
+class MalformedStoreError(TamperError):
+    """The store file is present but is not a store: empty, not JSON, the wrong
+    shape, or not a file at all.
+
+    A TamperError on purpose. Anyone who can write the store can write `{}`, and
+    that needs no key. When this was a RuntimeError it took the rc 3 path, which
+    the PAM module turns into PAM_SUCCESS before it prompts: a stolen password plus
+    an upload through the Host Client was a full bypass (issue #10). An absent
+    store is a different state, and stays one: nobody is enrolled, so probe says
+    rc 2 and the layers refuse the account as unenrolled.
+    """
+
+
 # --- store location ----------------------------------------------------------
 
-def find_store_dir():
-    """The durable payload directory on a VMFS datastore.
+def _osdata_dir():
+    """The OSDATA volume, or None on a host that has none (small USB/SD boot)."""
+    for path in sorted(glob.glob("/vmfs/volumes/OSDATA-*")):
+        if os.path.isdir(path):
+            return path
+    return None
 
-    /etc is a ramdisk rebuilt at every boot, so secrets cannot live there. ESXi
-    gives each mounted volume a friendly-name symlink beside its UUID directory;
-    match those and skip the installer-owned volumes.
+
+def legacy_store_dir():
+    """Where the store lived before it moved to OSDATA: the first VMFS datastore.
+
+    ESXi gives each mounted volume a friendly-name symlink beside its UUID
+    directory; match those and skip the installer-owned volumes. Still the store's
+    home on a host with no OSDATA, and on other hosts only the place `relocate`
+    moves an old store from. Returns None when there is no datastore.
     """
-    override = os.environ.get("ESXI_MFA_STORE_DIR")
-    if override:
-        return override
     for path in sorted(glob.glob("/vmfs/volumes/*")):
         name = os.path.basename(path)
         if name.startswith("BOOTBANK") or name.startswith("OSDATA-"):
@@ -164,11 +192,79 @@ def find_store_dir():
         if not os.path.islink(path) or not os.path.isdir(path):
             continue
         return os.path.join(path, STORE_DIRNAME)
-    raise RuntimeError("no VMFS datastore found for the MFA store")
+    return None
+
+
+def find_store_dir():
+    """The durable store directory: on OSDATA beside the key, when the host has it.
+
+    The store used to live on a VMFS datastore. hostd serves datastore files to the
+    Host Client browser and to /folder?dsName=... as root in both directions, so
+    anyone with a stolen password could replace it (issue #10). OSDATA is not
+    published by hostd, so that write path does not reach it.
+
+    A host with no OSDATA keeps the store on the datastore. The alternative,
+    /bootbank, is the wrong place for a file that is written on many logins: it is
+    often a USB or SD device, and an ESXi upgrade swaps bootbanks and can lose it,
+    which would lock out every enrolled account. There, datastore write access is a
+    denial of service (a malformed or forged store is refused), not a bypass.
+
+    /etc is a ramdisk rebuilt at every boot, so the store cannot live there.
+    """
+    override = os.environ.get("ESXI_MFA_STORE_DIR")
+    if override:
+        return override
+    osdata = _osdata_dir()
+    if osdata:
+        return os.path.join(osdata, STORE_DIRNAME)
+    legacy = legacy_store_dir()
+    if legacy:
+        return legacy
+    raise RuntimeError("no OSDATA volume or VMFS datastore found for the MFA store")
+
+
+def store_on_datastore():
+    """True when the store is on a datastore, i.e. the host has no OSDATA."""
+    try:
+        return (not os.environ.get("ESXI_MFA_STORE_DIR")
+                and _osdata_dir() is None and legacy_store_dir() is not None)
+    except RuntimeError:
+        return False
+
+
+def canonical_store_path():
+    """Where the store is written. Always the resolved store directory."""
+    return os.path.join(find_store_dir(), "store.json")
+
+
+def _legacy_store_file():
+    """The old datastore store file, when it is not the canonical one."""
+    if os.environ.get("ESXI_MFA_STORE_DIR"):
+        return None
+    legacy = legacy_store_dir()
+    if not legacy:
+        return None
+    path = os.path.join(legacy, "store.json")
+    return None if path == canonical_store_path() else path
 
 
 def store_path():
-    return os.path.join(find_store_dir(), "store.json")
+    """Where the store is read from.
+
+    The canonical path, except in one window: after the VIB moves the store to
+    OSDATA but before `esximfa relocate` (run by install.sh, also at boot) has
+    moved the old datastore file. Then the old file is read, so an upgrade does not
+    turn every enrolled account into an unenrolled one. The first write goes to
+    OSDATA, and from then on the old file is ignored. The fallback cannot become a
+    bypass: the old file is checked like any other (tag, malformed), so a file an
+    attacker puts there is refused.
+    """
+    path = canonical_store_path()
+    if not os.path.lexists(path):
+        old = _legacy_store_file()
+        if old and os.path.lexists(old):
+            return old
+    return path
 
 
 def load_conf():
@@ -309,15 +405,33 @@ def verify_store(data):
 
 
 def read_store(verify=True):
+    """The parsed store. Raises MalformedStoreError (a TamperError) when the file
+    is present but is not a store, and RuntimeError only for a real I/O fault.
+
+    The malformed check runs even with verify=False and even with no key: it needs
+    no key to see, and no command should treat such a file as a store.
+    """
+    path = store_path()
     try:
-        with open(store_path()) as fh:
-            data = json.load(fh)
+        with open(path, "rb") as fh:
+            raw = fh.read()
     except FileNotFoundError:
         return {"users": {}}
-    except (OSError, ValueError) as exc:
+    except IsADirectoryError:
+        # The Host Client datastore browser can create a folder by this name.
+        raise MalformedStoreError("%s is a directory, not a store" % path)
+    except OSError as exc:
         raise RuntimeError("store unreadable: %s" % exc)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError as exc:            # includes UnicodeDecodeError
+        raise MalformedStoreError(
+            "%s is MALFORMED (%s). Something wrote content that is not an "
+            "enrolment store. Treat it as tampering." % (path, exc))
     if not isinstance(data, dict) or not isinstance(data.get("users"), dict):
-        raise RuntimeError("store %s is malformed" % store_path())
+        raise MalformedStoreError(
+            "%s is MALFORMED: it has no 'users' table. Something wrote content "
+            "that is not an enrolment store. Treat it as tampering." % path)
     if verify:
         verify_store(data)
     return data
@@ -335,7 +449,7 @@ def write_store(data):
     anyway.
     """
     key = load_key()                    # RuntimeError -> rc 3, as everywhere else
-    path = store_path()
+    path = canonical_store_path()
     d = os.path.dirname(path)
     os.makedirs(d, exist_ok=True)
     os.chmod(d, 0o700)
@@ -394,7 +508,9 @@ class Lock:
 
 # --- seed encryption at rest -------------------------------------------------
 #
-# Why at all: the store lives on a VMFS datastore, and a datastore is reachable by
+# Why at all: the store lived on a VMFS datastore, and still does on a host with no
+# OSDATA. Even on OSDATA, sealing keeps the seeds out of datastore backups of old
+# stores. A datastore is reachable by
 # more than a host shell. hostd serves datastore files to the Host Client and to
 # /folder?dsName=... as root, so 0600 buys nothing there; the same LUN is usually
 # presented to every host in a cluster; and the storage underneath — SAN, an NFS
@@ -904,7 +1020,8 @@ def cmd_verify(args):
 
 
 def cmd_probe(args):
-    """probe <user> — is this account enrolled? 0 = yes, 2 = no, 3 = error.
+    """probe <user> — is this account enrolled? 0 = yes, 2 = no, 3 = error,
+    4 = store untrusted or malformed.
 
     Separate from `verify` on purpose. Callers need to distinguish "no seed" from
     "wrong code" *before* prompting, and doing that by submitting a junk code to
@@ -944,14 +1061,30 @@ def cmd_test(args):
 def cmd_status(args):
     # verify=False so that status still works on a store it is about to report as
     # untrusted — diagnosing that state is the whole point of the command.
+    # install.sh and uninstall.sh both parse this exact first line to locate the
+    # store directory. Keep its shape, and print it before the store is read, so
+    # they still find the directory when the store in it is malformed.
     try:
-        store = read_store(verify=False)
+        print("store: %s" % store_path())
     except RuntimeError as exc:
         print("esximfa: %s" % exc, file=sys.stderr)
         return 3
-    # install.sh and uninstall.sh both parse this exact first line to locate the
-    # store directory. Keep its shape.
-    print("store: %s" % store_path())
+    try:
+        store = read_store(verify=False)
+    except MalformedStoreError as exc:
+        print("tag:   *** MALFORMED — the store is not an enrolment store ***")
+        print("       %s" % exc)
+        print("       logins are refused (ON_TAMPER=deny). Treat this as an "
+              "incident. To recover,")
+        print("       move the file aside, then re-enrol: esximfa enroll <user>")
+        return 4
+    except RuntimeError as exc:
+        print("esximfa: %s" % exc, file=sys.stderr)
+        return 3
+    if store_on_datastore():
+        print("       (on a datastore: this host has no OSDATA. Datastore write "
+              "access can")
+        print("       make logins fail closed until an operator restores the store)")
     try:
         print("conf:  %s" % conf_path())
     except RuntimeError as exc:
@@ -984,9 +1117,7 @@ def cmd_status(args):
         print("tag:   *** INVALID — the store was modified by something without "
               "the key ***")
         print("       logins are refused (ON_TAMPER=deny). Treat this as an "
-              "incident: the")
-        print("       store is reachable from the Host Client datastore browser "
-              "and /folder.")
+              "incident.")
         print("       Do not reseal it until you know what changed.")
 
     plaintext = [u for u, e in store["users"].items()
@@ -1033,6 +1164,100 @@ def cmd_keypath(args):
     except RuntimeError as exc:
         print("esximfa: %s" % exc, file=sys.stderr)
         return 3
+    return 0
+
+
+def cmd_storepath(args):
+    """storepath [--legacy] — print the store path, or the old datastore one.
+
+    install.sh and uninstall.sh use this rather than parse `status`, and need the
+    old datastore directory too: to move an old config from it, and to purge it.
+    rc 2 with --legacy means there is no separate old location.
+    """
+    try:
+        if "--legacy" in args:
+            old = _legacy_store_file()
+            if not old:
+                return 2
+            print(old)
+        else:
+            print(canonical_store_path())
+    except RuntimeError as exc:
+        print("esximfa: %s" % exc, file=sys.stderr)
+        return 3
+    return 0
+
+
+def _remove_legacy(old):
+    """Delete the old datastore store and the files beside it that belong to it."""
+    for name in ("store.json", "store.json.tmp", ".lock"):
+        try:
+            os.remove(os.path.join(os.path.dirname(old), name))
+        except FileNotFoundError:
+            pass
+    try:
+        os.rmdir(os.path.dirname(old))      # only if nothing else is in it
+    except OSError:
+        pass
+
+
+def cmd_relocate(args):
+    """relocate — move an old datastore store to OSDATA. Idempotent.
+
+    Run by install.sh, on install and at every boot. It does nothing on a host
+    with no OSDATA, where the store stays on the datastore.
+
+    The old copy is deleted, not left behind. A writable file that looks like the
+    store is a hazard of its own, and while the OSDATA store is absent, store_path()
+    still reads it.
+
+    It refuses to move a store that is malformed or carries an invalid tag. Moving
+    it would carry content that something without the key wrote to the place that
+    is safe from that writer. An absent tag (a store from before authentication) is
+    moved; `migrate` gives it its tag after.
+    """
+    try:
+        new = canonical_store_path()
+        old = _legacy_store_file()
+    except RuntimeError as exc:
+        print("esximfa: %s" % exc, file=sys.stderr)
+        return 3
+    if not old or not os.path.lexists(old):
+        return 0
+    try:
+        with Lock():
+            if os.path.lexists(new):
+                _remove_legacy(old)
+                print("store: deleted a stale datastore copy at %s (%s is the store)"
+                      % (old, new))
+                return 0
+            # store_path() resolves to `old` here, so read_store checks that file.
+            data = read_store(verify=False)
+            if store_tag_state(data) == "invalid":
+                raise TamperError(
+                    "%s carries an invalid authentication tag; refusing to move a "
+                    "store that was modified without the key. Investigate first."
+                    % old)
+            with open(old, "rb") as fh:
+                raw = fh.read()
+            d = os.path.dirname(new)
+            os.makedirs(d, exist_ok=True)
+            os.chmod(d, 0o700)
+            tmp = new + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, new)
+            _remove_legacy(old)
+    except TamperError as exc:
+        print("esximfa: %s" % exc, file=sys.stderr)
+        return 4
+    except (OSError, RuntimeError) as exc:
+        print("esximfa: %s" % exc, file=sys.stderr)
+        return 3
+    print("store: moved off the datastore to %s" % new)
     return 0
 
 
@@ -1158,6 +1383,11 @@ def cmd_reseal(args):
                 alert("reseal --force on a store with an invalid tag: blessing "
                       "content that was modified without the key")
             write_store(store)
+    except TamperError as exc:
+        # Only a malformed store gets here (verify=False). There is nothing in it
+        # to bless, so --force does not apply.
+        print("esximfa: %s" % exc, file=sys.stderr)
+        return 4
     except (OSError, RuntimeError) as exc:
         print("esximfa: %s" % exc, file=sys.stderr)
         return 3
@@ -1441,6 +1671,8 @@ def main(argv):
         "test": cmd_test,
         "status": cmd_status,
         "keypath": cmd_keypath,
+        "storepath": cmd_storepath,
+        "relocate": cmd_relocate,
         "confpath": cmd_confpath,
         "config-check": cmd_config_check,
         "migrate": cmd_migrate,

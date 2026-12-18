@@ -283,6 +283,8 @@ did not report the key: something earlier in `sshd_config` sets
 /opt/esximfa/bin/esximfa test <user>            # prove a code verifies, changes nothing
 /opt/esximfa/bin/esximfa keypath                # where the seed key lives
 /opt/esximfa/bin/esximfa confpath               # where the canonical config lives
+/opt/esximfa/bin/esximfa storepath              # where the enrolment store lives
+/opt/esximfa/bin/esximfa relocate               # move an old datastore store to OSDATA (install.sh does this)
 /opt/esximfa/bin/esximfa config-check           # validate the config BEFORE applying it
 /opt/esximfa/bin/esximfa migrate                # seal plaintext seeds + authenticate the store
 /opt/esximfa/bin/esximfa reseal                 # (re)authenticate the store; upgrade path
@@ -349,8 +351,9 @@ That is what stops a Host Client datastore download, another cluster host, a SAN
 reader or a datastore backup from walking off with seeds that would mint valid codes
 forever. Design rationale: [design doc, *Seeds are sealed*](esxi-mfa-design.md#seeds-are-sealed-because-a-datastore-is-not-a-private-place).
 
-The consequence you have to plan for: **it is the one piece of state a datastore
-backup will not bring back.**
+The consequence you have to plan for: **a datastore backup will not bring it back.**
+On a host with OSDATA the store and the config sit in the same directory, so a
+datastore backup does not hold them either.
 
 ```sh
 # copy it off-host, into the password manager beside the bypass codes
@@ -358,13 +361,22 @@ ssh -i <key> root@<esxi> 'cat $(/opt/esximfa/bin/esximfa keypath)'
 
 # the config lives in the same place and is policy, so take it too
 ssh -i <key> root@<esxi> 'cat $(/opt/esximfa/bin/esximfa confpath)'
+
+# and the store: sealed seeds, bypass-code hashes, replay state
+ssh -i <key> root@<esxi> 'cat $(/opt/esximfa/bin/esximfa storepath)'
 ```
 
 The key also authenticates the **store**, not just the seeds inside it: a subkey of
 it signs the whole file, so content written by anything that does not hold the key
-is refused rather than believed. That is what closes datastore *write* access as a
-bypass — see the
+is refused rather than believed. A store file that is present but is not a store
+(empty, not JSON, `{}`, a directory) is refused the same way. Together that is what
+closes datastore *write* access as a bypass — see the
 [design doc](esxi-mfa-design.md#sealing-protected-the-read-path-and-left-the-write-path-open).
+
+The store itself now lives on OSDATA beside the key, out of hostd's reach; a host with
+no OSDATA keeps it on the datastore and `esximfa status` says so. There, datastore
+write access can still refuse logins, so the break-glass routes matter more. Details:
+[design doc](esxi-mfa-design.md#the-store-moved-off-the-datastore-too).
 
 ### It is on OSDATA because `/etc` cannot hold it
 
@@ -419,8 +431,8 @@ Removes the sshd `ForceCommand`, the PAM line, the `profile.local` stanza, the b
 hook and `/etc/esxi-mfa/`,
 then runs `auto-backup.sh`. It removes only its own lines, so any other tool's hooks
 in the same PAM file survive.
-Enrolment secrets on the datastore are kept — and so is the seed key on OSDATA,
-deliberately and together: the kept store is sealed with that key, so dropping one
+Enrolment secrets are kept (on OSDATA, or on the datastore on a host with no
+OSDATA) — and so is the seed key on OSDATA, deliberately and together: the kept store is sealed with that key, so dropping one
 would turn "secrets kept" into "everyone re-enrols" on the next install.
 
 ### 3b. Also delete the enrolment secrets
@@ -537,10 +549,10 @@ and *tested* before you enforce anything.
 
 **Know what a revert costs:**
 
-- It restores the whole VM disk, so **anything on the datastore is lost** — including
-  `/vmfs/volumes/<ds>/esxi-mfa/` (the enrolment secrets) and anything else living
-  there. Where OSDATA is a partition of the same virtual disk — the usual nested
-  case — the seed key rolls back with it, so you land on a matching key/store pair,
+- It restores the whole VM disk, so **anything on the datastore is lost**, and
+  anything else living there. Where OSDATA is a partition of the same virtual disk —
+  the usual nested case — the seed key, the config and the enrolment store
+  (`<osdata>/esxi-mfa/`) roll back with it, so you land on a matching key/store pair,
   or on no MFA at all if the snapshot predates the install.
 - **Anyone else's in-flight work on that host goes with it.** Prefer your own
   pre-change snapshot over a shared baseline.
@@ -567,14 +579,16 @@ and *tested* before you enforce anything.
 | AD users cannot SSH but can use the Web UI | The known AD issue — unenrolled domain users are denied. See the design doc. |
 | Prompted twice on one login | The `ESXI_MFA_PASSED` flag did not propagate. Check `pam_putenv` succeeded in `syslog.log`. |
 | MFA silently stopped enforcing after a reboot | Either the boot hook did not run — expected under secure boot, where `profile.local` and `rc.local.d` are both skipped — or the seed key was lost, so sealed seeds no longer decrypt and verification fails open. `esximfa status` distinguishes them. |
-| `esximfa status` shows `tag: *** INVALID ***`, logins refused | The store was modified by something that does not hold the seed key — a forged enrolment, an injected bypass code, a rewound counter. **Treat it as an incident**, not a fault: the store is reachable from the Host Client datastore browser and `/folder?dsName=…`. Do not `reseal` it until you know what changed; get in with the break-glass account or `ssh -i <key> host 'cmd'`. |
+| `esximfa status` shows `tag: *** INVALID ***`, logins refused | The store was modified by something that does not hold the seed key — a forged enrolment, an injected bypass code, a rewound counter. **Treat it as an incident**, not a fault: on a host with no OSDATA the store is reachable from the Host Client datastore browser and `/folder?dsName=…`; on OSDATA, the writer had a root shell. Do not `reseal` it until you know what changed; get in with the break-glass account or `ssh -i <key> host 'cmd'`. |
+| `esximfa status` shows `tag: *** MALFORMED ***`, logins refused with no code prompt | `store.json` is present but is not a store: empty, not JSON, `{}`, or a directory. Same incident handling as `INVALID`. `reseal` refuses it, even with `--force`, because there is nothing in it to bless. Move the file aside and restore the store from your off-host copy, or re-enrol (`esximfa enroll <user>`). |
+| `install.sh` stops with *could not move the enrolment store* | `esximfa relocate` refused the old datastore store: it is malformed or carries an invalid tag. Treat it like the two rows above; nothing was moved. |
 | `esximfa status` shows `tag: *** MISSING ***`, logins refused | The store carries no authentication tag. Expected exactly once, on a host upgraded from a version that predates store authentication — run `esximfa reseal` (the installer does this for you). Otherwise the tag was stripped, which is the same problem as the row above. |
 | `esximfa status` shows `seed: *** N unsealed plaintext seed(s) ***` | Enrolments that predate sealing. They are refused, because a plaintext seed needs no key to write. `esximfa migrate` seals them. |
 | An exemption you added had no effect | Almost always a key that was silently ignored — `EXEMPT_USER` for `EXEMPT_USERS`, or a value the installer rejected as not-an-account-list. `esximfa config-check` names it; nothing else does. |
 | A break-glass account is refused despite being in `EXEMPT_USERS` | The edit was probably never applied, so both layers are still on the old list. `esximfa config-check` says `not applied yet` and names both lists; `install.sh --boot` fixes it. If it *was* applied, check the name against `/etc/passwd` — a misspelling exempts nobody, and `config-check` flags that too. |
 | Everyone denied right after editing the config | A malformed value no longer does this (bad values are reported and the default kept), but an `EXEMPT_USERS` the installer rejected will have fallen back to `vpxuser,dcui`, dropping a break-glass exemption. Check `grep pam_esximfa /etc/pam.d/system-auth-tally`. |
 | `esximfa status` shows `key: ... is missing` | The seed key is gone. Sealed seeds cannot be decrypted and MFA is **failing open**. If it went missing across a reboot, check it is on OSDATA and not `/etc` — `/etc` does not persist new files. See [§2.5](#25-the-seed-key--back-it-up-now). |
-| `Verification code:` then `WARNING: MFA verification error — second factor NOT enforced` | Layer 2 saw rc 3 from the helper: an internal error, so it failed open. Almost always the seed key — run `esximfa status`. Other causes: the store unreadable, or no datastore matched by `find_store_dir()`. |
+| `Verification code:` then `WARNING: MFA verification error — second factor NOT enforced` | Layer 2 saw rc 3 from the helper: an internal error, so it failed open. Almost always the seed key — run `esximfa status`. Other causes: an I/O error reading the store, or no OSDATA and no datastore matched by `find_store_dir()`. A store that is present but malformed is *not* this row — that is refused (`MALFORMED`, above). |
 | Sealed seeds fail to decrypt after a restore | The store and the key came back from different points in time — a datastore-only restore while the boot device was untouched, or someone deleted the key and a later `enroll` generated a fresh one. Restore the matching key from your off-host copy, or re-enrol. A full-VM snapshot revert is *not* a cause: it restores the whole disk, so key and store roll back together. |
 | `SEED` column says `plaintext` | Enrolled before sealing existed. Still works; run `esximfa migrate` to seal it. |
 | `vib install` fails `Device or resource busy` | The module is still mapped. See [§3c](#3c-remove-the-vib--needs-a-reboot-and-the-order-matters). |

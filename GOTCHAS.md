@@ -229,6 +229,22 @@ write it can choose its contents.
 | Public-key `scp`/`sftp` | A file-read channel that bypasses login-time controls |
 | Datastore backups, VM snapshots and reverts | Carry the file, and roll its state back with them |
 
+**Authenticating the file is not enough if a parse error fails open.** The store was
+authenticated, and the host still let a stolen password through: an upload of `{}`
+raised a parse error, the helper reported that as an internal fault (`rc 3`), and the
+PAM module fails open on internal faults. No key was needed. A folder named
+`store.json`, which the Host Client browser can create, did the same. Measured on
+8.0U3 ([issue #10](https://github.com/eyesecurity/esxi-mfa-prototype/issues/10)). If
+an attacker can write a file, *every* way it can fail to parse is attacker input, and
+has to take the same path as a forgery. Keep fail-open for faults the attacker cannot
+cause, such as a missing key or an I/O error.
+
+**The better fix is to leave the datastore.** The store now lives on OSDATA, beside
+the key; hostd returns HTTP 404 for a `PUT` to `/folder/...?dsName=OSDATA-<uuid>`. A
+host with no OSDATA keeps it on the datastore: `/bootbank` is the only other
+persistent place, and a file written at many logins does not belong on a USB/SD
+device that an ESXi upgrade can swap out.
+
 ---
 
 ## The shell environment

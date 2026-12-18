@@ -283,18 +283,22 @@ The installer does these steps, in this sequence:
    accept clock drift.
 2. **It shows a warning if secure boot is on.** Layer 2 and the boot hook do not work
    under secure boot.
-3. **It enrols `root`.** It shows a QR code that you can scan, the base32 secret for
+3. **It moves the enrolment store to OSDATA**, next to the key, and deletes the copy on
+   the datastore. This applies only to a store from an earlier version. If the host has
+   no OSDATA, the store stays on the datastore, and the installer shows a warning. See
+   [The store](#the-store).
+4. **It enrols `root`.** It shows a QR code that you can scan, the base32 secret for
    manual entry, and **10 single-use bypass codes**.
-4. **It asks you to type a working code.** This is the important step. The installer
+5. **It asks you to type a working code.** This is the important step. The installer
    does **not** write an enforcing PAM line until a code verifies. If the check
    fails, it installs the line as `optional`. Then logins continue to work. *The
    installer cannot lock you out.*
-5. It connects the layers:
+6. It connects the layers:
    - layer 1 into `/etc/pam.d/system-auth-tally`,
    - layer 2 into `/etc/ssh/sshd_config` (as a `ForceCommand`) and into
      `/etc/profile.local`,
    - a re-apply hook into `/etc/rc.local.d/local.sh`.
-6. It runs `/sbin/auto-backup.sh`. `/etc` is a ramdisk, so without this backup none of
+7. It runs `/sbin/auto-backup.sh`. `/etc` is a ramdisk, so without this backup none of
    these edits stay after a reboot.
 
 Before you answer the prompt, scan the QR code with Google Authenticator or Microsoft
@@ -349,8 +353,8 @@ This location prevents a theft of the seeds through these channels:
 - a datastore backup.
 
 A stolen seed makes valid codes forever. But this location has a cost that you must
-plan for: **a datastore backup does not restore the key.** It is the only item of
-state that this backup does not bring back.
+plan for: **a datastore backup does not restore the key.** On a host with OSDATA, it
+does not restore the store or the config either. They are all in the same directory.
 
 ```sh
 # copy it off-host, beside the bypass codes
@@ -358,13 +362,15 @@ ssh -i <key> root@<esxi-host> 'cat $(/opt/esximfa/bin/esximfa keypath)'
 
 # the config sits in the same directory and is security policy — take it too
 ssh -i <key> root@<esxi-host> 'cat $(/opt/esximfa/bin/esximfa confpath)'
+
+# the store holds the sealed seeds and bypass-code state — take it too
+ssh -i <key> root@<esxi-host> 'cat $(/opt/esximfa/bin/esximfa storepath)'
 ```
 
 The key has two functions. It seals the seeds. It also authenticates the full store.
-So the host refuses an edit from a writer that does not hold the key. This prevents
-the use of the datastore as a write channel into the MFA state. This is necessary
-because hostd serves the Host Client datastore browser and `/folder?dsName=…` as
-root.
+So the host refuses an edit from a writer that does not hold the key. This is
+necessary where the store is on a datastore, because hostd serves the Host Client
+datastore browser and `/folder?dsName=…` as root, for reads and for writes.
 
 Do **not** move the key to `/etc`. We tried this, and it fails with no message:
 
@@ -376,6 +382,40 @@ Do **not** move the key to `/etc`. We tried this, and it fails with no message:
 
 A host with no OSDATA (USB or SD boot) uses `/bootbank` instead. `esximfa status`
 shows a warning for this, because an ESXi upgrade can lose the key there.
+
+### The store
+
+The store holds the sealed seeds, the bypass-code hashes and the replay state:
+
+```sh
+/opt/esximfa/bin/esximfa storepath
+# /vmfs/volumes/OSDATA-<uuid>/esxi-mfa/store.json    0600
+```
+
+The store is on OSDATA, next to the key. hostd does not publish OSDATA, so the Host
+Client datastore browser and `/folder?dsName=…` cannot read it or write it. We
+measured this: a `PUT` to `/folder/esxi-mfa/store.json?dsName=OSDATA-…` returns HTTP
+404.
+
+On a host with no OSDATA, the store stays on the first datastore. It does not go to
+`/bootbank`: the host writes the store at many logins, `/bootbank` is often a USB or
+SD device, and an ESXi upgrade can lose a file there. The installer and `esximfa
+status` show a warning on these hosts. A person with the root password can then
+replace the store through the Host Client. This cannot bypass MFA: the host refuses a
+forged or malformed store. But it refuses logins until you restore the store. Keep a
+break-glass route that does not go through the store (Step 7).
+
+The host refuses a store file that is present but is not a store: an empty file, a
+file that is not JSON, `{}`, or a directory. The PAM module denies the login and does
+not ask for a code (`rc 4`). Earlier versions failed open here
+([issue #10](https://github.com/eyesecurity/esxi-mfa-prototype/issues/10)).
+
+**Upgrade from a version with the store on the datastore.** `install.sh` runs
+`esximfa relocate` at installation and at each boot. It moves the store to OSDATA and
+deletes the datastore copy. It does not move a store that is malformed or that has an
+incorrect tag; then the installer stops, and `esximfa status` tells you why. Until the
+move, the host reads the old store, so enrolled accounts can still log in after the VIB
+upgrade.
 
 ---
 
@@ -398,7 +438,7 @@ Example output from a lab host:
 
 ```text
 [root@esxi-lab-01:~] /opt/esximfa/bin/esximfa status
-store: /vmfs/volumes/datastore1/esxi-mfa/store.json
+store: /vmfs/volumes/OSDATA-6a6c4de9-2af89c42-e589-000c2953363a/esxi-mfa/store.json
 conf:  /vmfs/volumes/OSDATA-6a6c4de9-2af89c42-e589-000c2953363a/esxi-mfa/esximfa.conf
 key:   /vmfs/volumes/OSDATA-6a6c4de9-2af89c42-e589-000c2953363a/esxi-mfa/seed.key (ok)
 tag:   authenticated by the seed key
@@ -408,7 +448,8 @@ root             2026-10-27   6/10       sealed     59770168
 
 Expect these lines:
 
-- a `store:` line,
+- a `store:` line, with a path on OSDATA. On a host with no OSDATA, a datastore path
+  and a warning,
 - a `conf:` line,
 - `key: … (ok)`,
 - `tag: authenticated by the seed key`,
@@ -417,9 +458,9 @@ Expect these lines:
 If SEED shows `plaintext`, or the tag shows `MISSING`, run
 `/opt/esximfa/bin/esximfa migrate`.
 
-If the tag shows **INVALID**, a writer that does not hold the key changed the store.
-This is an incident, not a fault. The host refuses logins on purpose. This must not
-occur on a new installation.
+If the tag shows **INVALID** or **MALFORMED**, a writer that does not hold the key
+changed the store. This is an incident, not a fault. The host refuses logins on
+purpose. This must not occur on a new installation.
 
 Do a check of each path that you use, not only of your current path:
 
@@ -678,7 +719,7 @@ If you are fully locked out, use the sequence in
 
 ```sh
 /opt/esximfa/bin/uninstall.sh            # remove enforcement, keep enrolments
-/opt/esximfa/bin/uninstall.sh --purge    # also delete the seed store and the key
+/opt/esximfa/bin/uninstall.sh --purge    # also delete the seed store, the key and the config
 ```
 
 To remove the **VIB**, you must reboot without the module, and the sequence is

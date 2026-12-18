@@ -61,8 +61,10 @@ ESXI = _env("ESXI_HOST")
 KEY = _env("ESXI_KEY")
 PW = _env("ESXI_ROOTPW")
 OTHER_KEY = os.environ.get("ESXI_OTHER_KEY")
-STORE = _env("ESXI_STORE", "/vmfs/volumes/datastore1/esxi-mfa/store.json")
 HELPER = "/opt/esximfa/bin/esximfa"
+# Asked of the helper, not hardcoded: OSDATA on most hosts, the datastore on a host
+# with none. ESXI_STORE overrides.
+STORE = os.environ.get("ESXI_STORE") or "$(%s storepath)" % HELPER
 SSH_BASE = ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR"]
 

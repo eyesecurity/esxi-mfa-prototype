@@ -202,9 +202,12 @@ itself needs only stdlib (`hmac`, `hashlib`, `base64`, `struct`).
 `/etc` is a ramdisk and is rebuilt on every boot, so nothing durable lives there.
 
 ```
-/vmfs/volumes/<datastore>/esxi-mfa/     durable: sealed seeds, bypass hashes, replay state,
-                                       authenticated by a subkey of the seed key
-/vmfs/volumes/OSDATA-<uuid>/esxi-mfa/   seed encryption key — persistent, local, not a datastore
+/vmfs/volumes/OSDATA-<uuid>/esxi-mfa/   seed encryption key, canonical config, and the store
+                                       (sealed seeds, bypass hashes, replay state, authenticated
+                                       by a subkey of the seed key) — persistent, local, not a
+                                       datastore
+/vmfs/volumes/<datastore>/esxi-mfa/     the store, ONLY on a host with no OSDATA; elsewhere an
+                                       old copy that `esximfa relocate` moves and deletes
 /opt/esximfa/lib/pam_esximfa.so         VIB-installed (survives reboot natively)
 <osdata>/esxi-mfa/esximfa.conf          canonical config — NOT on the datastore
 /etc/esxi-mfa/esximfa.conf              runtime config copy, rebuilt at boot
@@ -214,15 +217,17 @@ itself needs only stdlib (`hmac`, `hashlib`, `base64`, `struct`).
 ```
 
 Bypass codes are stored as PBKDF2 hashes and consumed atomically; **used-code state
-lives on the datastore**, or a reboot would make spent codes valid again.
+lives in the persistent store**, not in `/etc`, or a reboot would make spent codes
+valid again.
 
 Re-application at boot uses `/etc/rc.local.d/local.sh`. Under
 secure boot that hook does not run — see Prerequisites.
 
 ### Seeds are sealed, because a datastore is not a private place
 
-The store files are mode `0600` on the datastore, and **that protects almost
-nothing**. It does not even stop other local users, which was the original claim
+The store files were mode `0600` on the datastore — where they still are on a host
+with no OSDATA, see [The store moved off the datastore too](#the-store-moved-off-the-datastore-too)
+— and **that protects almost nothing**. It does not even stop other local users, which was the original claim
 here: measured on 8.0U3, an ESXi account that can obtain a shell holds the Admin
 role and its shell runs **euid 0** regardless of its `/etc/passwd` uid — a fresh
 account came out `uid 1000, euid 0` and could read `/etc/shadow` — while an account
@@ -351,14 +356,78 @@ helper returns a distinct rc 4 for it, both layers deny, and it is logged at
   the auth stack, and the PAM line stays hot-editable. `ON_TAMPER=allow` reverses
   the trade for an operator who rates lockout the greater risk.
 
-The residual cost is honest and worth stating: **someone who can write the datastore
-can now cause a denial of service** — corrupt the store and SSH and console logins
-are refused until an operator intervenes. That is the intended trade. They could
-previously have done worse, quietly.
+The residual cost is honest and worth stating: **someone who can write the store can
+cause a denial of service** — corrupt it and SSH and console logins are refused until
+an operator intervenes. That is the intended trade. They could previously have done
+worse, quietly. Since the store moved to OSDATA (below), the Host Client no longer
+reaches it, so this cost remains only on hosts with no OSDATA.
 
 `esximfa reseal` refuses a store whose tag is present but wrong, unless `--force`.
 Blessing such a store is the laundering step for the whole attack, so it should not
 be a reflex; an absent tag is the upgrade case and reseals without argument.
+
+### A malformed store must not fail open
+
+Authentication only helps if every route through `read_store` reaches it. One did
+not: content that did not parse at all. `{}`, `[]`, an empty or truncated file, or
+`{"users": []}` raised `RuntimeError`, which is this helper's "malfunction" signal,
+so `probe` and `verify` returned rc 3 and the PAM module returned `PAM_SUCCESS`
+before it prompted. The tag check was never reached. A folder named `store.json` —
+which the Host Client datastore browser can create — did the same through
+`IsADirectoryError`. So a stolen password, an upload of two bytes, and an SSH login
+with the same password was a complete bypass, for every account including
+unenrolled ones, since `probe` never got as far as answering rc 2
+([issue #10](https://github.com/eyesecurity/esxi-mfa-prototype/issues/10)).
+
+Measured on 8.0U3 build-24677879 with 0.1.0: `PUT /folder/esxi-mfa/store.json?dsName=datastore1`
+with `{}` returned HTTP 200, and a password SSH login with code `000000` reached a
+shell; syslog showed `pam_esximfa: helper unusable, FAILING OPEN`.
+
+A store file that is present but is not a store now raises `MalformedStoreError`, a
+`TamperError`, and takes the rc 4 path. The rule behind it: **if an attacker can
+write a file, every way it can fail to parse is attacker input.** Fail-open stays for
+faults the attacker cannot cause — a missing key (on OSDATA), a genuine I/O error.
+The check needs no key, so it applies with the key missing too. An *absent* store is
+unchanged: nobody is enrolled, `probe` says rc 2, and the layers refuse the account
+as unenrolled. `reseal` refuses a malformed store even with `--force`, since there is
+nothing in it to bless, and `status` reports `MALFORMED` after printing the store
+path, so the installer and uninstaller can still find the directory.
+
+### The store moved off the datastore too
+
+Authentication and the malformed check turn datastore write access from a bypass into
+a denial of service. Moving the store removes the write channel instead: it now lives
+on OSDATA beside the key and the config, which hostd does not publish. Measured on the
+same host: a `PUT` to `/folder/esxi-mfa/store.json?dsName=OSDATA-<uuid>` returns HTTP
+404 and the store is unchanged, and a `{}` uploaded to the old datastore path is
+ignored — login still asks for a code.
+
+`esximfa relocate` moves an old datastore store and deletes the copy, because a
+writable file that looks like the store is its own hazard. `install.sh` runs it at
+install and at every boot. It refuses a store that is malformed or carries an invalid
+tag: moving it would carry content written without the key to the place that is safe
+from that writer. An absent tag (a store from before authentication) is moved, and
+`migrate` tags it. Until the move has run, `store_path()` still reads the old
+datastore file, so a VIB upgrade does not turn every enrolled account into an
+unenrolled one; the first write goes to OSDATA, after which the old file is ignored.
+This fallback cannot become a bypass: the old file is checked like any other.
+Measured: after the 0.1.1 VIB was installed and before `install.sh` ran, `probe root`
+was rc 0; `install.sh` moved the store, and the host login matrix passed 5/5.
+
+**Hosts with no OSDATA keep the store on the datastore.** The only other persistent
+place is `/bootbank`, and it is the wrong one for this file: the store is written at
+many logins (replay counter, throttle state, spent bypass codes), `/bootbank` is often
+a USB or SD device, and an ESXi upgrade swaps bootbanks and can lose the file — which
+would refuse every enrolled account. `install.sh` and `esximfa status` warn on these
+hosts, and there datastore write access remains a denial of service.
+
+Two things that were argued from the old placement, re-checked:
+
+- *The key must be off the datastore so that datastore write access cannot reach the
+  "unverifiable" state.* Still true, and now the store is off it too.
+- *A datastore backup restores the store but not the key.* On an OSDATA host it now
+  restores neither, so the off-host backup must take the key, the config and the
+  store together (`esximfa storepath`).
 
 ### The config is not on the datastore either
 
@@ -478,8 +547,9 @@ Lockout is the dominant risk: the console and DCUI traverse the same PAM stack, 
 misfiring gate locks out every path including physical access.
 
 - The module is wired `requisite`, never `required` at the top, and returns
-  `PAM_SUCCESS` on **internal** error (unreadable seed store, helper missing) —
-  failing open on malfunction while failing closed on a wrong code.
+  `PAM_SUCCESS` on **internal** error (an I/O error reading the store, helper
+  missing) — failing open on malfunction while failing closed on a wrong code. A
+  store that is present but malformed is not a malfunction: it is refused (rc 4).
 - **The escape hatch is the PAM config, which is hot-editable.** Deleting the
   `pam_esximfa` line from `system-auth-tally` disarms MFA instantly, with no reboot
   and no VIB change. Worth knowing: the VIB itself *cannot* be hot-removed
@@ -543,11 +613,21 @@ Additionally verified by hand:
   `Reboot Required: false`. A *changed* `.so` is the case that still needs the
   reboot dance below.
 - **Store authentication holds against a writer without the key**
-  (`mfa/tests/test_store_integrity.py`, 54/54, runs anywhere): a forged plaintext
+  (`mfa/tests/test_store_integrity.py`, 75/75, runs anywhere): a forged plaintext
   enrolment, a sealed seed swapped for a plaintext one, an injected bypass hash, an
-  un-spent bypass code and a rewound replay counter are all refused with rc 4,
+  un-spent bypass code, a rewound replay counter and a malformed store (`{}`, `[]`,
+  empty, truncated, not JSON, not UTF-8, a directory) are all refused with rc 4,
   while a lost key still fails open and `reseal`/`migrate` still carry an upgraded
   host across.
+- **The malformed-store bypass (issue #10) is closed on a real host**: on 8.0U3 with
+  the fix, `{}` or a directory in place of the store gives `probe` rc 4 and a
+  password SSH login is denied with no code prompt
+  (`pam_esximfa: DENY store not authenticated`). The store location is covered by
+  `mfa/tests/test_store_location.py` (28/28) and measured as described in
+  [The store moved off the datastore too](#the-store-moved-off-the-datastore-too).
+  That `0.1.0` → `0.1.1` upgrade did **not** go in place: `vib update` failed with
+  `Device or resource busy` on the tardisk even with the PAM line deleted, and
+  needed the reboot sequence.
 - **The pubkey flag regression test passes**: `ESXI_MFA_PASSED=[]` in a pubkey
   session, so layer 2 is never skipped on that path.
 - **A pre-existing third-party hook in the same PAM file survived** install,
@@ -721,9 +801,10 @@ domain-joined, and the safety gate should cover more than `root`.
   re-added, a **planted key** has the old bypass back.
 - Secrets live on the host: root can read seeds and forge codes. MFA defends against
   stolen credentials, not an already-rooted host.
-- **Datastore write access is a denial of service.** The store is authenticated, so
-  it can no longer be forged — but it can be corrupted, and that refuses SSH and
-  console logins until an operator intervenes (`ON_TAMPER=allow` trades this back
+- **On a host with no OSDATA, datastore write access is a denial of service.** The
+  store stays on the datastore there. It is authenticated and malformed content is
+  refused, so it can no longer be forged — but it can be corrupted, and that refuses
+  SSH and console logins until an operator intervenes (`ON_TAMPER=allow` trades this back
   for a fail-open). Recovery does not go through the store: break-glass account,
   `ssh host 'cmd'` with a key in `EXEMPT_KEYS`, or deleting the PAM line.
 - An attacker who can delete the **key** as well as write the store gets a
