@@ -258,6 +258,10 @@ exempt. Fingerprints are the `SHA256:` form `ssh-keygen -lf` prints; any charact
 outside that form voids the whole list (`config-check` says so), and only the first
 `EXEMPT_KEYS=` line is read.
 
+A listed key does **not** get SSH tunnels. `ssh -N -L/-D/-R` never reaches the gate,
+so the gate's stanza carries `disableforwarding yes` for every key. Agent forwarding
+(`ssh -A`) is off with it.
+
 What it costs: a listed key is root with no second factor, on every SSH channel.
 Treat it like the break-glass password — one emergency key, kept off-host, plus the
 automation keys you cannot do without. A listed key with a terminal (`ssh -t`, or a
@@ -582,6 +586,7 @@ and *tested* before you enforce anything.
 | Symptom | Cause |
 | --- | --- |
 | "Invalid code" but the code looks right | Clock drift, or replay protection. If the authenticator runs ahead, a future counter may have been accepted, which correctly blocks the current window for up to ~60 s. Wait for the next code; fix NTP. |
+| `ssh -L`/`-D`/`-R` fails (`administratively prohibited`, or the tunnel connects and drops); syslog shows `refused local port forward` | Expected. The sshd gate writes `disableforwarding yes`, for every key, because `ssh -N` never runs the gate. It holds even if `allowtcpforwarding` is set to `yes` with `esxcli`. See the [design doc](esxi-mfa-design.md#tunnels-open-no-session-so-the-gate-never-sees-them). |
 | AD users cannot SSH but can use the Web UI | The known AD issue — unenrolled domain users are denied. See the design doc. |
 | Prompted twice on one login | The `ESXI_MFA_PASSED` flag did not propagate. Check `pam_putenv` succeeded in `syslog.log`. |
 | MFA silently stopped enforcing after a reboot | Either the boot hook did not run — expected under secure boot, where `profile.local` and `rc.local.d` are both skipped — or the seed key was lost, so sealed seeds no longer decrypt and verification fails open. `esximfa status` distinguishes them. |

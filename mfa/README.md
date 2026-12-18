@@ -94,6 +94,12 @@ for what sealing does and does not buy.
   code. They are refused unless the key is in `EXEMPT_KEYS`; a listed key is a
   complete bypass, including a file-read channel to the store and the key, and it
   opens a shell with no code too. Every such session is logged.
+- `ssh -N` opens no session, so the ForceCommand never runs for it. Tunnels
+  (`-L`, `-D`, `-R`) are closed by `disableforwarding yes` in the gate's stanza,
+  for every key, listed or not — and with it agent and X11 forwarding. ESXi ships
+  `allowtcpforwarding no` anyway; the stanza is what holds if an operator turns it on.
+  While `esxcli` has just rewritten `sshd_config` and the gate is not yet back, that
+  protection is gone with it (issue #11).
 - **The Web UI / vSphere API is password-only.** No prompt channel exists there, and
   hostd cannot load the module, so the PAM line uses
   `[success=ok module_unknown=ignore default=bad]` to keep those logins working.
